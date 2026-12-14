@@ -1,0 +1,1624 @@
+"""GTK3 3-column Aurora UI with animated hero gradient and LoopyLoop."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import math
+import os
+import threading
+import time
+import webbrowser
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+
+from models import (  # noqa: E402
+    LoopRange,
+    PlaybackState,
+    Playlist,
+    Theme,
+    Track,
+    format_ms,
+    normalize_spotify_uri,
+    should_loop_seek,
+)
+from soloist_client import (  # noqa: E402
+    DEVICE_NAME,
+    SoloistProcess,
+    has_soloist_api_key,
+    save_soloist_api_key,
+)
+from spotify_api import (  # noqa: E402
+    CONFIG_DIR,
+    SpotifyWebClient,
+    fetch_cached_image,
+    finish_pkce_login,
+    load_auth_config,
+    start_pkce_login,
+)
+
+PINNED_FILE = os.path.join(CONFIG_DIR, "pinned.json")
+PINNED_TRACKS_FILE = os.path.join(CONFIG_DIR, "pinned_tracks.json")
+RECENT_PLS_FILE = os.path.join(CONFIG_DIR, "recent_playlists.json")
+
+
+def current_iso_week() -> str:
+    iso = datetime.date.today().isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
+
+
+def load_pinned_tracks(uri: str) -> tuple[Track, ...]:
+    if not os.path.isfile(PINNED_TRACKS_FILE):
+        return ()
+    try:
+        with open(PINNED_TRACKS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        entry = raw.get(uri) if isinstance(raw, dict) else None
+        if not isinstance(entry, dict) or entry.get("week") != current_iso_week():
+            return ()
+        return tuple(
+            Track(
+                uri=str(t.get("uri") or ""),
+                name=str(t.get("name") or ""),
+                artists=str(t.get("artists") or ""),
+            )
+            for t in (entry.get("tracks") or [])
+            if isinstance(t, dict) and t.get("name")
+        )
+    except (OSError, json.JSONDecodeError):
+        return ()
+
+
+def save_pinned_tracks(uri: str, tracks: tuple[Track, ...]) -> None:
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        raw: dict[str, object] = {}
+        if os.path.isfile(PINNED_TRACKS_FILE):
+            with open(PINNED_TRACKS_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    raw = loaded
+        raw[uri] = {
+            "week": current_iso_week(),
+            "tracks": [{"uri": t.uri, "name": t.name, "artists": t.artists} for t in tracks],
+        }
+        with open(PINNED_TRACKS_FILE, "w", encoding="utf-8") as f:
+            json.dump(raw, f, indent=2)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
+def load_recent_playlist_order() -> dict[str, float]:
+    if not os.path.isfile(RECENT_PLS_FILE):
+        return {}
+    try:
+        with open(RECENT_PLS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            return {str(k): float(v) for k, v in raw.items()}
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return {}
+
+
+def save_recent_playlist_order(order: dict[str, float]) -> None:
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(RECENT_PLS_FILE, "w", encoding="utf-8") as f:
+            json.dump(order, f)
+    except OSError:
+        pass
+
+
+def load_pinned() -> tuple[Playlist, ...]:
+    if not os.path.isfile(PINNED_FILE):
+        return ()
+    try:
+        with open(PINNED_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, list):
+            return ()
+        return tuple(
+            Playlist(
+                uri=str(item.get("uri") or ""),
+                name=str(item.get("name") or "Pinned"),
+                owner="Pinned",
+                kind="pinned",
+            )
+            for item in raw
+            if isinstance(item, dict) and item.get("uri")
+        )
+    except (OSError, json.JSONDecodeError):
+        return ()
+
+
+def save_pinned(items: tuple[Playlist, ...]) -> None:
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(PINNED_FILE, "w", encoding="utf-8") as f:
+            json.dump([{"name": p.name, "uri": p.uri} for p in items], f, indent=2)
+    except OSError:
+        pass
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
+    h = hex_color.lstrip("#")
+    if len(h) != 6:
+        return (0.3, 1.0, 0.76)
+    return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0)
+
+
+def build_css(t: Theme) -> str:
+    return f"""
+    window, .root-bg {{
+        background-color: {t.main};
+        color: {t.text};
+    }}
+    .panel {{
+        background-color: {t.sidebar};
+        border: 1px solid {t.misc};
+        border-radius: 10px;
+        padding: 10px;
+    }}
+    .player-bar {{
+        background-color: {t.player};
+        border-top: 1px solid {t.misc};
+        padding: 8px 12px;
+    }}
+    .card-btn {{
+        background-color: {t.card};
+        color: {t.text};
+        border: 1px solid {t.misc};
+        border-radius: 8px;
+        padding: 8px 10px;
+    }}
+    .card-btn:hover {{
+        background-color: {t.tab_active};
+        border-color: {t.button};
+    }}
+    .pill-btn {{
+        background-color: {t.card};
+        color: {t.subtext};
+        border: 1px solid {t.misc};
+        border-radius: 14px;
+        padding: 4px 12px;
+    }}
+    .pill-active {{
+        background-color: {t.tab_active};
+        color: {t.button};
+        border: 1px solid {t.button};
+    }}
+    .accent-btn {{
+        background-color: {t.button};
+        color: {t.main};
+        font-weight: bold;
+        border-radius: 18px;
+        padding: 6px 14px;
+        border: none;
+    }}
+    .accent-btn:hover {{
+        background-color: {t.selected_row};
+    }}
+    .loop-active {{
+        background-color: {t.button_active};
+        color: {t.text};
+        font-weight: bold;
+        border-radius: 6px;
+    }}
+    entry {{
+        background-color: {t.card};
+        color: {t.text};
+        border: 1px solid {t.misc};
+        border-radius: 16px;
+        padding: 6px 12px;
+    }}
+    entry:focus {{
+        border-color: {t.button};
+    }}
+    button {{
+        background-color: {t.card};
+        color: {t.text};
+        border: 1px solid {t.misc};
+        border-radius: 6px;
+    }}
+    button:hover {{
+        background-color: {t.tab_active};
+    }}
+    .subtext {{
+        color: {t.subtext};
+        font-size: 11px;
+    }}
+    .section-title {{
+        color: {t.text};
+        font-weight: bold;
+        font-size: 15px;
+    }}
+    list, row {{
+        background-color: transparent;
+        color: {t.text};
+    }}
+    row:selected {{
+        background-color: {t.tab_active};
+        color: {t.selected_row};
+    }}
+    scale trough {{
+        background-color: {t.misc};
+        border-radius: 4px;
+        min-height: 5px;
+    }}
+    scale highlight {{
+        background-color: {t.button};
+        border-radius: 4px;
+    }}
+    scale slider {{
+        background-color: {t.text};
+        border-radius: 7px;
+        min-width: 12px;
+        min-height: 12px;
+    }}
+    """
+
+
+class AuroraHeroLabel(Gtk.DrawingArea):
+    """Animated linear-gradient hero title matching Spicetify Aurora."""
+
+    def __init__(self, text: str, theme: Theme, font_size: int = 30) -> None:
+        super().__init__()
+        self._text = text
+        self._font_size = font_size
+        self._phase = 0.0
+        self._c1 = _hex_to_rgb(theme.button_active)  # #8a7dff violet
+        self._c2 = _hex_to_rgb(theme.notification)   # #4fd8ff sky
+        self._c3 = _hex_to_rgb(theme.button)         # #4dffc3 aurora mint
+        self.set_size_request(-1, font_size + 22)
+        self.connect("draw", self._on_draw)
+        self._timer_id = GLib.timeout_add(45, self._tick)
+
+    def set_text(self, text: str) -> None:
+        if text != self._text:
+            self._text = text
+            self.queue_draw()
+
+    def stop(self) -> None:
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+
+    def _tick(self) -> bool:
+        if self.get_mapped():
+            self._phase = (self._phase + 0.03) % (2.0 * math.pi)
+            self.queue_draw()
+        return True
+
+    def _on_draw(self, _widget: Gtk.Widget, cr: cairo.Context) -> bool:
+        alloc = self.get_allocation()
+        layout = PangoCairo.create_layout(cr)
+        desc = Pango.FontDescription(f"Sans Bold {self._font_size}")
+        layout.set_font_description(desc)
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_width(max(100, alloc.width - 8) * Pango.SCALE)
+        layout.set_text(self._text, -1)
+
+        _, logical = layout.get_pixel_extents()
+        y_off = max(0, (alloc.height - logical.height) // 2)
+
+        shift = (math.sin(self._phase) + 1.0) * 0.5
+        pat = cairo.LinearGradient(-alloc.width * 0.3 + shift * alloc.width * 0.6, 0, alloc.width * 1.1, 0)
+        pat.add_color_stop_rgb(0.0, *self._c1)
+        pat.add_color_stop_rgb(0.5, *self._c2)
+        pat.add_color_stop_rgb(1.0, *self._c3)
+
+        cr.move_to(2, y_off)
+        PangoCairo.layout_path(cr, layout)
+        cr.set_source(pat)
+        cr.fill()
+        return False
+
+
+def _pixbuf_from_bytes(data: bytes, size: int) -> GdkPixbuf.Pixbuf | None:
+    try:
+        loader = GdkPixbuf.PixbufLoader()
+        loader.write(data)
+        loader.close()
+        pb = loader.get_pixbuf()
+        if pb:
+            return pb.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
+    except Exception:
+        return None
+    return None
+
+
+class LightSpotifyApp(Gtk.Window):
+    def __init__(self, theme: Theme) -> None:
+        super().__init__(title="Light Spotify — Aurora")
+        self.theme = theme
+        self.set_default_size(1240, 760)
+        self.set_border_width(8)
+        self.get_style_context().add_class("root-bg")
+
+        self.soloist = SoloistProcess()
+        self.web = SpotifyWebClient()
+        self.running = True
+
+        self.playback = PlaybackState()
+        self.loop = LoopRange()
+        self.playlists: tuple[Playlist, ...] = ()
+        self.pinned: tuple[Playlist, ...] = load_pinned()
+        self.recent_pl_order: dict[str, float] = load_recent_playlist_order()
+        self.recently_played: tuple[Track, ...] = ()
+        self.current_collection_tracks: tuple[Track, ...] = ()
+        self.current_collection: Playlist | None = None
+        self.library_filter = "all"
+        self._detach_headless = False
+        self._last_queue_key: tuple[tuple[str, str], ...] = ()
+        self._current_track_liked = False
+        self._checked_liked_uri = ""
+
+        self._last_loop_seek_ts = 0.0
+        self._ignore_seek = False
+        self._ignore_vol = False
+        self._vol_timer: int | None = None
+        self._current_art_url = ""
+
+        self._apply_css()
+        self._build_ui()
+        self._render_library()
+        self.connect("delete-event", self._on_close)
+
+        if not has_soloist_api_key():
+            self._open_setup_dialog(initial=True)
+
+        start_res = self.soloist.start()
+        if not start_res.is_ok():
+            self.now_title.set_text("Soloist missing")
+            self.now_artist.set_text(start_res.error)  # type: ignore[union-attr]
+
+        threading.Thread(target=self._poll_loop, daemon=True).start()
+        if self.web.is_authenticated():
+            self._refresh_library_async()
+
+    def _apply_css(self) -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(build_css(self.theme).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.add(root)
+
+        # --- Top Bar ---
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        root.pack_start(top, False, False, 0)
+
+        home_btn = Gtk.Button(label="🏠 Home")
+        home_btn.connect("clicked", lambda *_: self._show_home())
+        top.pack_start(home_btn, False, False, 0)
+
+        self.search_entry = Gtk.Entry()
+        self.search_entry.set_placeholder_text("What do you want to play? (or paste Spotify link/URI)")
+        self.search_entry.connect("activate", self._on_search)
+        top.pack_start(self.search_entry, True, True, 0)
+
+        setup_btn = Gtk.Button(label="⚙ Setup / Login")
+        setup_btn.connect("clicked", lambda *_: self._open_setup_dialog(initial=False))
+        top.pack_end(setup_btn, False, False, 0)
+
+        headless_btn = Gtk.Button(label="Headless")
+        headless_btn.set_tooltip_text(
+            "Drop UI (~130 MB freed) and keep Soloist (~93 MB) running for phone control"
+        )
+        headless_btn.connect("clicked", self._on_switch_headless)
+        top.pack_end(headless_btn, False, False, 0)
+
+        # --- 3-Column Body ---
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        root.pack_start(body, True, True, 0)
+
+        # Left Sidebar: Your Library
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        left.set_size_request(270, -1)
+        left.get_style_context().add_class("panel")
+        body.pack_start(left, False, False, 0)
+
+        lib_hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        left.pack_start(lib_hdr_box, False, False, 0)
+        lib_hdr = Gtk.Label(label="Your Library")
+        lib_hdr.set_xalign(0)
+        lib_hdr.get_style_context().add_class("section-title")
+        lib_hdr_box.pack_start(lib_hdr, True, True, 0)
+
+        pin_btn = Gtk.Button(label="+ Pin")
+        pin_btn.set_tooltip_text("Pin a Spotify link/URI (e.g. Discover Weekly) for 1-click play")
+        pin_btn.connect("clicked", self._on_pin_dialog)
+        lib_hdr_box.pack_end(pin_btn, False, False, 0)
+
+        pills = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        left.pack_start(pills, False, False, 0)
+        self.pill_all = self._make_pill("All", "all", pills, active=True)
+        self.pill_pl = self._make_pill("Playlists", "playlists", pills)
+        self.pill_mfy = self._make_pill("Made For You", "made", pills)
+
+        self.lib_filter_entry = Gtk.Entry()
+        self.lib_filter_entry.set_placeholder_text("Filter library...")
+        self.lib_filter_entry.connect("changed", lambda *_: self._render_library())
+        left.pack_start(self.lib_filter_entry, False, False, 0)
+
+        lib_scroll = Gtk.ScrolledWindow()
+        lib_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        left.pack_start(lib_scroll, True, True, 0)
+
+        self.lib_list = Gtk.ListBox()
+        self.lib_list.connect("row-activated", self._on_library_activated)
+        lib_scroll.add(self.lib_list)
+
+        # Center Panel: Stack (Home / Playlist / Search)
+        center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        center.get_style_context().add_class("panel")
+        body.pack_start(center, True, True, 0)
+
+        self.center_stack = Gtk.Stack()
+        center.pack_start(self.center_stack, True, True, 0)
+
+        self._build_home_view()
+        self._build_collection_view()
+        self._build_search_view()
+
+        # Right Sidebar: Now Playing + Queue
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        right.set_size_request(280, -1)
+        right.get_style_context().add_class("panel")
+        body.pack_start(right, False, False, 0)
+
+        np_hdr = Gtk.Label(label="Now Playing")
+        np_hdr.set_xalign(0)
+        np_hdr.get_style_context().add_class("section-title")
+        right.pack_start(np_hdr, False, False, 0)
+
+        self.now_art = Gtk.Image()
+        self.now_art.set_size_request(240, 240)
+        right.pack_start(self.now_art, False, False, 0)
+
+        self.now_title = Gtk.Label(label=f"Ready ({DEVICE_NAME})")
+        self.now_title.set_xalign(0)
+        self.now_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.now_title.modify_font(Pango.FontDescription("Sans Bold 13"))
+        right.pack_start(self.now_title, False, False, 0)
+
+        self.now_artist = Gtk.Label(label="Connect via Spotify or select a track")
+        self.now_artist.set_xalign(0)
+        self.now_artist.set_ellipsize(Pango.EllipsizeMode.END)
+        self.now_artist.get_style_context().add_class("subtext")
+        right.pack_start(self.now_artist, False, False, 0)
+
+        np_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        right.pack_start(np_actions, False, False, 2)
+
+        self.like_btn = Gtk.Button(label="♡ Like")
+        self.like_btn.set_tooltip_text("Like / Unlike current song (unlike requires confirmation)")
+        self.like_btn.connect("clicked", self._on_like_clicked)
+        np_actions.pack_start(self.like_btn, True, True, 0)
+
+        self.add_pl_btn = Gtk.Button(label="+ Playlist")
+        self.add_pl_btn.set_tooltip_text("Add current song to a playlist")
+        self.add_pl_btn.connect("clicked", self._on_add_to_playlist_clicked)
+        np_actions.pack_start(self.add_pl_btn, True, True, 0)
+
+        q_hdr = Gtk.Label(label="Up Next (Queue)")
+        q_hdr.set_xalign(0)
+        q_hdr.get_style_context().add_class("section-title")
+        right.pack_start(q_hdr, False, False, 4)
+
+        q_scroll = Gtk.ScrolledWindow()
+        q_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        right.pack_start(q_scroll, True, True, 0)
+        self.queue_list = Gtk.ListBox()
+        self.queue_list.set_activate_on_single_click(False)
+        self.queue_list.connect("row-activated", self._on_track_row_activated)
+        q_scroll.add(self.queue_list)
+
+        # --- Bottom Player Bar ---
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        bar.get_style_context().add_class("player-bar")
+        root.pack_start(bar, False, False, 0)
+
+        # Left mini info
+        mini_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mini_box.set_size_request(240, -1)
+        bar.pack_start(mini_box, False, False, 0)
+        self.mini_art = Gtk.Image()
+        self.mini_art.set_size_request(44, 44)
+        mini_box.pack_start(self.mini_art, False, False, 0)
+        mini_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        mini_box.pack_start(mini_txt, True, True, 0)
+        self.mini_title = Gtk.Label(label="Not playing")
+        self.mini_title.set_xalign(0)
+        self.mini_title.set_ellipsize(Pango.EllipsizeMode.END)
+        mini_txt.pack_start(self.mini_title, False, False, 0)
+        self.mini_artist = Gtk.Label(label="")
+        self.mini_artist.set_xalign(0)
+        self.mini_artist.set_ellipsize(Pango.EllipsizeMode.END)
+        self.mini_artist.get_style_context().add_class("subtext")
+        mini_txt.pack_start(self.mini_artist, False, False, 0)
+
+        # Center controls + seek
+        center_ctl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        bar.pack_start(center_ctl, True, True, 0)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btns.set_halign(Gtk.Align.CENTER)
+        center_ctl.pack_start(btns, False, False, 0)
+
+        self.shuf_btn = Gtk.Button(label="⇄ Off")
+        self.shuf_btn.set_tooltip_text("Shuffle: Off")
+        self.shuf_btn.connect("clicked", self._on_toggle_shuffle)
+        btns.pack_start(self.shuf_btn, False, False, 0)
+
+        prev_btn = Gtk.Button(label="⏮")
+        prev_btn.connect("clicked", lambda *_: self._ctl_async(["prev"]))
+        btns.pack_start(prev_btn, False, False, 0)
+
+        self.play_btn = Gtk.Button(label="▶")
+        self.play_btn.get_style_context().add_class("accent-btn")
+        self.play_btn.connect("clicked", self._on_play_pause)
+        btns.pack_start(self.play_btn, False, False, 0)
+
+        next_btn = Gtk.Button(label="⏭")
+        next_btn.connect("clicked", lambda *_: self._ctl_async(["next"]))
+        btns.pack_start(next_btn, False, False, 0)
+
+        self.rep_btn = Gtk.Button(label="↻ Off")
+        self.rep_btn.set_tooltip_text("Repeat: Off (click for Playlist)")
+        self.rep_btn.connect("clicked", self._on_cycle_repeat)
+        btns.pack_start(self.rep_btn, False, False, 0)
+
+        seek_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        center_ctl.pack_start(seek_box, False, False, 0)
+        self.pos_lbl = Gtk.Label(label="0:00")
+        self.pos_lbl.get_style_context().add_class("subtext")
+        seek_box.pack_start(self.pos_lbl, False, False, 0)
+
+        self.seek_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1000, 100)
+        self.seek_scale.set_draw_value(False)
+        self.seek_scale.connect("value-changed", self._on_seek_changed)
+        seek_box.pack_start(self.seek_scale, True, True, 0)
+
+        self.dur_lbl = Gtk.Label(label="0:00")
+        self.dur_lbl.get_style_context().add_class("subtext")
+        seek_box.pack_start(self.dur_lbl, False, False, 0)
+
+        # Right: LoopyLoop + Activate + Volume
+        right_ctl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bar.pack_end(right_ctl, False, False, 0)
+
+        btn_a = Gtk.Button(label="A")
+        btn_a.set_tooltip_text("LoopyLoop: Set start point A at current time")
+        btn_a.connect("clicked", self._on_set_loop_a)
+        right_ctl.pack_start(btn_a, False, False, 0)
+
+        btn_b = Gtk.Button(label="B")
+        btn_b.set_tooltip_text("LoopyLoop: Set end point B at current time")
+        btn_b.connect("clicked", self._on_set_loop_b)
+        right_ctl.pack_start(btn_b, False, False, 0)
+
+        self.loop_btn = Gtk.Button(label="Loop")
+        self.loop_btn.set_tooltip_text("Toggle A-B LoopyLoop")
+        self.loop_btn.connect("clicked", self._on_toggle_loop)
+        right_ctl.pack_start(self.loop_btn, False, False, 0)
+
+        btn_clr = Gtk.Button(label="×")
+        btn_clr.set_tooltip_text("Clear LoopyLoop A-B markers")
+        btn_clr.connect("clicked", self._on_clear_loop)
+        right_ctl.pack_start(btn_clr, False, False, 0)
+
+        self.loop_lbl = Gtk.Label(label="")
+        self.loop_lbl.get_style_context().add_class("subtext")
+        right_ctl.pack_start(self.loop_lbl, False, False, 0)
+
+        act_btn = Gtk.Button(label="🔊")
+        act_btn.set_tooltip_text("Activate this PC as Spotify Connect speaker")
+        act_btn.connect("clicked", lambda *_: self._ctl_async(["activate"]))
+        right_ctl.pack_start(act_btn, False, False, 0)
+
+        self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 2)
+        self.vol_scale.set_size_request(95, -1)
+        self.vol_scale.set_draw_value(False)
+        self.vol_scale.set_value(40)
+        self.vol_scale.connect("value-changed", self._on_volume_changed)
+        right_ctl.pack_start(self.vol_scale, False, False, 0)
+
+    def _make_pill(self, label: str, key: str, box: Gtk.Box, active: bool = False) -> Gtk.Button:
+        btn = Gtk.Button(label=label)
+        btn.get_style_context().add_class("pill-btn")
+        if active:
+            btn.get_style_context().add_class("pill-active")
+        btn.connect("clicked", lambda *_: self._set_library_filter(key))
+        box.pack_start(btn, False, False, 0)
+        return btn
+
+    def _set_library_filter(self, key: str) -> None:
+        self.library_filter = key
+        for k, btn in (("all", self.pill_all), ("playlists", self.pill_pl), ("made", self.pill_mfy)):
+            ctx = btn.get_style_context()
+            if k == key:
+                ctx.add_class("pill-active")
+            else:
+                ctx.remove_class("pill-active")
+        self._render_library()
+
+    def _build_home_view(self) -> None:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_border_width(8)
+        scroll.add(box)
+
+        self.home_hero = AuroraHeroLabel("Welcome Back", self.theme, font_size=26)
+        box.pack_start(self.home_hero, False, False, 0)
+
+        self.home_status = Gtk.Label(label="")
+        self.home_status.set_xalign(0)
+        self.home_status.set_line_wrap(True)
+        self.home_status.get_style_context().add_class("subtext")
+        if not self.web.is_authenticated():
+            self.home_status.set_text(
+                "Library not connected yet — click '⚙ Setup / Login' (top right) and click OK to authorize in your browser."
+            )
+        box.pack_start(self.home_status, False, False, 0)
+
+        self.home_grid = Gtk.FlowBox()
+        self.home_grid.set_max_children_per_line(2)
+        self.home_grid.set_min_children_per_line(2)
+        self.home_grid.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.home_grid.set_row_spacing(8)
+        self.home_grid.set_column_spacing(8)
+        box.pack_start(self.home_grid, False, False, 0)
+
+        mfy_hdr = Gtk.Label(label="Made For You (from your Library)")
+        mfy_hdr.set_xalign(0)
+        mfy_hdr.get_style_context().add_class("section-title")
+        box.pack_start(mfy_hdr, False, False, 4)
+
+        self.made_for_you_box = Gtk.FlowBox()
+        self.made_for_you_box.set_max_children_per_line(4)
+        self.made_for_you_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.made_for_you_box.set_row_spacing(8)
+        self.made_for_you_box.set_column_spacing(8)
+        box.pack_start(self.made_for_you_box, False, False, 0)
+
+        rec_hdr = Gtk.Label(label="Recently Played")
+        rec_hdr.set_xalign(0)
+        rec_hdr.get_style_context().add_class("section-title")
+        box.pack_start(rec_hdr, False, False, 4)
+
+        self.recent_list = Gtk.ListBox()
+        self.recent_list.set_activate_on_single_click(False)
+        self.recent_list.connect("row-activated", self._on_track_row_activated)
+        box.pack_start(self.recent_list, False, False, 0)
+
+        self.center_stack.add_named(scroll, "home")
+
+    def _build_collection_view(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box.pack_start(hdr, False, False, 0)
+
+        self.col_art = Gtk.Image()
+        self.col_art.set_size_request(110, 110)
+        hdr.pack_start(self.col_art, False, False, 0)
+
+        meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        hdr.pack_start(meta, True, True, 0)
+        self.col_hero = AuroraHeroLabel("Liked Songs", self.theme, font_size=28)
+        meta.pack_start(self.col_hero, False, False, 0)
+
+        self.col_sub = Gtk.Label(label="")
+        self.col_sub.set_xalign(0)
+        self.col_sub.get_style_context().add_class("subtext")
+        meta.pack_start(self.col_sub, False, False, 0)
+
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        meta.pack_start(actions, False, False, 4)
+        play_col_btn = Gtk.Button(label="▶ Play")
+        play_col_btn.get_style_context().add_class("accent-btn")
+        play_col_btn.connect("clicked", self._on_play_current_collection)
+        actions.pack_start(play_col_btn, False, False, 0)
+
+        self.col_filter_entry = Gtk.Entry()
+        self.col_filter_entry.set_placeholder_text("Filter tracks in view...")
+        self.col_filter_entry.connect("changed", lambda *_: self._render_collection_tracks())
+        actions.pack_start(self.col_filter_entry, True, True, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box.pack_start(scroll, True, True, 0)
+        self.col_track_list = Gtk.ListBox()
+        self.col_track_list.set_activate_on_single_click(False)
+        self.col_track_list.connect("row-activated", self._on_track_row_activated)
+        scroll.add(self.col_track_list)
+
+        self.center_stack.add_named(box, "collection")
+
+    def _build_search_view(self) -> None:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(8)
+        scroll.add(box)
+
+        self.search_hero = AuroraHeroLabel("Search", self.theme, font_size=24)
+        box.pack_start(self.search_hero, False, False, 0)
+
+        self.search_col_box = Gtk.FlowBox()
+        self.search_col_box.set_max_children_per_line(3)
+        self.search_col_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.search_col_box.set_row_spacing(6)
+        self.search_col_box.set_column_spacing(6)
+        box.pack_start(self.search_col_box, False, False, 0)
+
+        self.search_track_list = Gtk.ListBox()
+        self.search_track_list.set_activate_on_single_click(False)
+        self.search_track_list.connect("row-activated", self._on_track_row_activated)
+        box.pack_start(self.search_track_list, False, False, 0)
+
+        self.center_stack.add_named(scroll, "search")
+
+    def _show_home(self) -> None:
+        self.center_stack.set_visible_child_name("home")
+
+    # --- Async Data & Actions ---
+    def _ctl_async(self, args: list[str]) -> None:
+        threading.Thread(target=lambda: self.soloist.ctl(args), daemon=True).start()
+
+    def _refresh_library_async(self) -> None:
+        def worker() -> None:
+            try:
+                pl_res = self.web.get_library_playlists()
+                rec_res = self.web.get_recently_played()
+                err = ""
+                if not pl_res.is_ok():
+                    err = pl_res.error  # type: ignore[union-attr]
+                elif not rec_res.is_ok():
+                    err = rec_res.error  # type: ignore[union-attr]
+                GLib.idle_add(
+                    self._on_library_loaded,
+                    pl_res.unwrap_or(()),
+                    rec_res.unwrap_or(()),
+                    err,
+                )
+            except Exception as exc:
+                GLib.idle_add(self.home_status.set_text, f"Library load error: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_library_loaded(
+        self, playlists: tuple[Playlist, ...], recent: tuple[Track, ...], err: str = ""
+    ) -> bool:
+        self.playlists = playlists
+        self.recently_played = recent
+        self.home_status.set_text(f"API notice: {err}" if err else "")
+        self._render_library()
+        self._render_home()
+        return False
+
+    def _render_library(self) -> None:
+        for child in self.lib_list.get_children():
+            self.lib_list.remove(child)
+
+        q = self.lib_filter_entry.get_text().strip().lower()
+        liked_items = [p for p in self.playlists if p.kind == "liked"]
+        other_pls = sorted(
+            (p for p in self.playlists if p.kind != "liked"),
+            key=lambda p: self.recent_pl_order.get(p.uri, 0.0),
+            reverse=True,
+        )
+        combined = self.pinned + tuple(liked_items) + tuple(other_pls)
+        for pl in combined:
+            if self.library_filter == "made" and pl.owner.lower() not in ("spotify", "pinned"):
+                continue
+            if self.library_filter == "playlists" and pl.kind == "album":
+                continue
+            if q and q not in pl.name.lower() and q not in pl.owner.lower():
+                continue
+
+            row = Gtk.ListBoxRow()
+            row._playlist = pl  # type: ignore[attr-defined]
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hbox.set_border_width(4)
+            row.add(hbox)
+
+            img = Gtk.Image()
+            img.set_size_request(36, 36)
+            hbox.pack_start(img, False, False, 0)
+            if pl.image_url:
+                self._load_image_into(pl.image_url, img, 36)
+
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            hbox.pack_start(vbox, True, True, 0)
+            lbl = Gtk.Label(label=pl.name)
+            lbl.set_xalign(0)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            vbox.pack_start(lbl, False, False, 0)
+            sub = Gtk.Label(label=f"{pl.kind.title()} • {pl.owner}")
+            sub.set_xalign(0)
+            sub.set_ellipsize(Pango.EllipsizeMode.END)
+            sub.get_style_context().add_class("subtext")
+            vbox.pack_start(sub, False, False, 0)
+
+            if pl.kind == "pinned":
+                row.connect("button-press-event", self._on_pinned_right_click, pl)
+
+            self.lib_list.add(row)
+        self.lib_list.show_all()
+
+    def _render_home(self) -> None:
+        for box in (self.home_grid, self.made_for_you_box):
+            for ch in box.get_children():
+                box.remove(ch)
+        for ch in self.recent_list.get_children():
+            self.recent_list.remove(ch)
+
+        for pl in self.playlists[:8]:
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("card-btn")
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            btn.add(hbox)
+            img = Gtk.Image()
+            img.set_size_request(36, 36)
+            hbox.pack_start(img, False, False, 0)
+            if pl.image_url:
+                self._load_image_into(pl.image_url, img, 36)
+            lbl = Gtk.Label(label=pl.name)
+            lbl.set_xalign(0)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            hbox.pack_start(lbl, True, True, 0)
+            btn.connect("clicked", lambda _b, p=pl: self._open_collection(p))
+            self.home_grid.add(btn)
+
+        made = [p for p in self.playlists if p.owner.lower() == "spotify"][:8]
+        for pl in made:
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("card-btn")
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            btn.add(vbox)
+            img = Gtk.Image()
+            img.set_size_request(88, 88)
+            vbox.pack_start(img, False, False, 0)
+            if pl.image_url:
+                self._load_image_into(pl.image_url, img, 88)
+            lbl = Gtk.Label(label=pl.name)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            vbox.pack_start(lbl, False, False, 0)
+            btn.connect("clicked", lambda _b, p=pl: self._open_collection(p))
+            self.made_for_you_box.add(btn)
+
+        for idx, t in enumerate(self.recently_played, 1):
+            self.recent_list.add(self._make_track_row(idx, t))
+
+        self.home_grid.show_all()
+        self.made_for_you_box.show_all()
+        self.recent_list.show_all()
+
+    def _on_library_activated(self, _box: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        pl: Playlist | None = getattr(row, "_playlist", None)
+        if pl:
+            self._open_collection(pl)
+
+    def _on_pin_dialog(self, *_) -> None:
+        dialog = Gtk.Dialog(title="Pin Spotify Link / URI", transient_for=self, flags=0)
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        area = dialog.get_content_area()
+        area.set_border_width(12)
+        area.set_spacing(8)
+
+        area.add(Gtk.Label(label="Name (e.g. Discover Weekly):"))
+        name_entry = Gtk.Entry()
+        name_entry.set_placeholder_text("Discover Weekly")
+        area.add(name_entry)
+
+        area.add(Gtk.Label(label="Spotify Link or URI:"))
+        uri_entry = Gtk.Entry()
+        uri_entry.set_placeholder_text("https://open.spotify.com/playlist/...")
+        area.add(uri_entry)
+
+        dialog.show_all()
+        resp = dialog.run()
+        name = name_entry.get_text().strip() or "Pinned"
+        uri = normalize_spotify_uri(uri_entry.get_text())
+        dialog.destroy()
+
+        if resp == Gtk.ResponseType.OK and uri:
+            self.pinned = (*self.pinned, Playlist(uri=uri, name=name, owner="Pinned", kind="pinned"))
+            save_pinned(self.pinned)
+            self._render_library()
+
+    def _on_pinned_right_click(
+        self, _widget: Gtk.Widget, event: Gdk.EventButton, pl: Playlist
+    ) -> bool:
+        if event.button != 3:
+            return False
+        menu = Gtk.Menu()
+        item = Gtk.MenuItem(label=f'Unpin "{pl.name}"')
+        item.connect("activate", lambda *_: self._unpin(pl.uri))
+        menu.append(item)
+        menu.show_all()
+        menu.popup_at_pointer(event)
+        return True
+
+    def _unpin(self, uri: str) -> None:
+        self.pinned = tuple(p for p in self.pinned if p.uri != uri)
+        save_pinned(self.pinned)
+        self._render_library()
+
+    def _refresh_liked_status(self, uri: str) -> None:
+        if not uri or not self.web.is_authenticated():
+            return
+        self._checked_liked_uri = uri
+
+        if pl.kind == "pinned":
+            cached = load_pinned_tracks(pl.uri)
+            self.col_sub.set_text(
+                f"Pinned • {len(cached)} tracks cached ({current_iso_week()})"
+                if cached
+                else "Pinned • Click ▶ Play to load & cache this week's tracks"
+            )
+            self.current_collection_tracks = cached
+            self._render_collection_tracks()
+            return
+
+        def worker() -> None:
+            res = self.web.is_track_liked(uri)
+            if res.is_ok():
+                GLib.idle_add(self._set_liked_ui, bool(res.value))  # type: ignore[union-attr]
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_liked_ui(self, liked: bool) -> bool:
+        self._current_track_liked = liked
+        ctx = self.like_btn.get_style_context()
+        if liked:
+            ctx.add_class("pill-active")
+            self.like_btn.set_label("♥ Liked")
+        else:
+            ctx.remove_class("pill-active")
+            self.like_btn.set_label("♡ Like")
+        return False
+
+    def _on_like_clicked(self, *_) -> None:
+        track = self.playback.track
+        if not track or not track.uri or not self.web.is_authenticated():
+            return
+        if self._current_track_liked:
+            dlg = Gtk.MessageDialog(
+                transient_for=self,
+                flags=0,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.NONE,
+                text=f'Remove "{track.name}" from Liked Songs?',
+            )
+            dlg.format_secondary_text("Confirm removal so you don't lose liked songs by accident.")
+            dlg.add_button("Keep Liked", Gtk.ResponseType.CANCEL)
+            dlg.add_button("Remove", Gtk.ResponseType.OK)
+            dlg.set_default_response(Gtk.ResponseType.CANCEL)
+            resp = dlg.run()
+            dlg.destroy()
+            if resp != Gtk.ResponseType.OK:
+                return
+
+            def unlike_worker() -> None:
+                res = self.web.unlike_track(track.uri)
+                if res.is_ok():
+                    GLib.idle_add(self._set_liked_ui, False)
+                else:
+                    GLib.idle_add(self._show_action_error, str(res.error))  # type: ignore[union-attr]
+
+            threading.Thread(target=unlike_worker, daemon=True).start()
+        else:
+            def like_worker() -> None:
+                res = self.web.like_track(track.uri)
+                if res.is_ok():
+                    GLib.idle_add(self._set_liked_ui, True)
+                else:
+                    GLib.idle_add(self._show_action_error, str(res.error))  # type: ignore[union-attr]
+
+            threading.Thread(target=like_worker, daemon=True).start()
+
+    def _on_add_to_playlist_clicked(self, *_) -> None:
+        track = self.playback.track
+        if not track or not track.uri or not self.web.is_authenticated():
+            return
+        editable = [p for p in self.playlists if p.kind == "playlist"]
+        if not editable:
+            return
+
+        dlg = Gtk.Dialog(title=f'Add "{track.name}" to Playlist', transient_for=self, flags=0)
+        dlg.set_default_size(340, 380)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)
+        area = dlg.get_content_area()
+        area.set_border_width(8)
+        area.set_spacing(6)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        area.pack_start(scroll, True, True, 0)
+        lb = Gtk.ListBox()
+        scroll.add(lb)
+
+        chosen: list[Playlist] = []
+        for pl in editable:
+            row = Gtk.ListBoxRow()
+            row._pl = pl  # type: ignore[attr-defined]
+            lbl = Gtk.Label(label=f"{pl.name} ({pl.owner})")
+            lbl.set_xalign(0)
+            lbl.set_margin_top(6)
+            lbl.set_margin_bottom(6)
+            lbl.set_margin_start(6)
+            row.add(lbl)
+            lb.add(row)
+
+        def on_pick(_box: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+            pl = getattr(row, "_pl", None)
+            if pl:
+                chosen.append(pl)
+                dlg.response(Gtk.ResponseType.OK)
+
+        lb.connect("row-activated", on_pick)
+        dlg.show_all()
+        resp = dlg.run()
+        dlg.destroy()
+
+        if resp == Gtk.ResponseType.OK and chosen:
+            target = chosen[0]
+
+            def add_worker() -> None:
+                res = self.web.add_to_playlist(target.uri, track.uri)
+                if not res.is_ok():
+                    GLib.idle_add(self._show_action_error, str(res.error))  # type: ignore[union-attr]
+
+            threading.Thread(target=add_worker, daemon=True).start()
+
+    def _show_action_error(self, msg: str) -> bool:
+        self.home_status.set_text(f"Action failed (re-authorize in Setup if needed): {msg}")
+        return False
+
+    def _on_switch_headless(self, *_) -> None:
+        self._detach_headless = True
+        self._on_close()
+
+    def _mark_collection_played(self, pl: Playlist | None) -> None:
+        if not pl or pl.kind == "liked" or not pl.uri:
+            return
+        self.recent_pl_order[pl.uri] = time.time()
+        save_recent_playlist_order(self.recent_pl_order)
+        self._render_library()
+
+    def _open_collection(self, pl: Playlist) -> None:
+        self.current_collection = pl
+        self.col_hero.set_text(pl.name)
+        self.col_sub.set_text(f"{pl.kind.title()} • {pl.owner}")
+        self.col_filter_entry.set_text("")
+        if pl.image_url:
+            self._load_image_into(pl.image_url, self.col_art, 110)
+        else:
+            self.col_art.clear()
+        self.center_stack.set_visible_child_name("collection")
+
+        if pl.kind == "pinned":
+            cached = load_pinned_tracks(pl.uri)
+            self.col_sub.set_text(
+                f"Pinned • {len(cached)} tracks cached ({current_iso_week()})"
+                if cached
+                else "Pinned • Click ▶ Play to load & cache this week's tracks"
+            )
+            self.current_collection_tracks = cached
+            self._render_collection_tracks()
+            return
+
+        def worker() -> None:
+            if pl.kind == "liked":
+                res = self.web.get_liked_songs(limit=50)
+            elif pl.kind == "album":
+                res = self.web.get_album_tracks(pl.uri)
+            else:
+                res = self.web.get_playlist_tracks(pl.uri, limit=100)
+            GLib.idle_add(self._on_collection_tracks, res.unwrap_or(()))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_collection_tracks(self, tracks: tuple[Track, ...]) -> bool:
+        self.current_collection_tracks = tracks
+        self._render_collection_tracks()
+        return False
+
+    def _render_collection_tracks(self) -> None:
+        for ch in self.col_track_list.get_children():
+            self.col_track_list.remove(ch)
+        q = self.col_filter_entry.get_text().strip().lower()
+        for idx, t in enumerate(self.current_collection_tracks, 1):
+            if q and q not in t.name.lower() and q not in t.artists.lower():
+                continue
+            self.col_track_list.add(self._make_track_row(idx, t))
+        self.col_track_list.show_all()
+
+    def _make_track_row(self, idx: int, t: Track) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row._track = t  # type: ignore[attr-defined]
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hbox.set_border_width(4)
+        row.add(hbox)
+
+        num = Gtk.Label(label=str(idx))
+        num.set_size_request(28, -1)
+        num.get_style_context().add_class("subtext")
+        hbox.pack_start(num, False, False, 0)
+
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        hbox.pack_start(title_box, True, True, 0)
+        title = Gtk.Label(label=t.name)
+        title.set_xalign(0)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title_box.pack_start(title, False, False, 0)
+        art = Gtk.Label(label=t.artists)
+        art.set_xalign(0)
+        art.set_ellipsize(Pango.EllipsizeMode.END)
+        art.get_style_context().add_class("subtext")
+        title_box.pack_start(art, False, False, 0)
+
+        alb = Gtk.Label(label=t.album)
+        alb.set_xalign(0)
+        alb.set_size_request(140, -1)
+        alb.set_ellipsize(Pango.EllipsizeMode.END)
+        alb.get_style_context().add_class("subtext")
+        hbox.pack_start(alb, False, False, 0)
+
+        dur = Gtk.Label(label=format_ms(t.duration_ms))
+        dur.set_size_request(46, -1)
+        dur.get_style_context().add_class("subtext")
+        hbox.pack_end(dur, False, False, 0)
+        return row
+
+    def _on_track_row_activated(self, box: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        t: Track | None = getattr(row, "_track", None)
+        if not t:
+            return
+        if box is self.col_track_list:
+            self._mark_collection_played(self.current_collection)
+            if self.current_collection and self.current_collection.kind == "pinned":
+                pl_uri = self.current_collection.uri
+                try:
+                    idx = self.current_collection_tracks.index(t)
+                except ValueError:
+                    idx = -1
+                if idx >= 0:
+                    curr_idx = -1
+                    cur = self.playback.track
+                    if cur:
+                        for i, ct in enumerate(self.current_collection_tracks):
+                            if (ct.uri and ct.uri == cur.uri) or (
+                                ct.name.lower() == cur.name.lower()
+                                and ct.artists.lower() == cur.artists.lower()
+                            ):
+                                curr_idx = i
+                                break
+
+                    def play_pinned_at_index() -> None:
+                        self.soloist.ctl(["shuffle", "off"])
+                        if curr_idx >= 0:
+                            diff = idx - curr_idx
+                            cmd = "next" if diff > 0 else "prev"
+                            for _ in range(abs(diff)):
+                                self.soloist.ctl([cmd])
+                                time.sleep(0.12)
+                            if diff == 0 and not self.playback.is_playing:
+                                self.soloist.ctl(["play"])
+                        else:
+                            self.soloist.ctl(["play", pl_uri])
+                            if idx > 0:
+                                time.sleep(1.4)
+                                for _ in range(idx):
+                                    self.soloist.ctl(["next"])
+                                    time.sleep(0.12)
+
+                    threading.Thread(target=play_pinned_at_index, daemon=True).start()
+                    return
+        if t.uri:
+            self._ctl_async(["play", t.uri])
+            return
+        if t.name and self.web.is_authenticated():
+            def resolve_and_play() -> None:
+                res = self.web.search(f"{t.name} {t.artists}".strip())
+                tracks, _ = res.unwrap_or(((), ()))
+                if tracks and tracks[0].uri:
+                    self.soloist.ctl(["play", tracks[0].uri])
+
+            threading.Thread(target=resolve_and_play, daemon=True).start()
+
+    def _on_play_current_collection(self, *_) -> None:
+        self._mark_collection_played(self.current_collection)
+        if self.current_collection and self.current_collection.kind == "pinned":
+            uri = self.current_collection.uri
+            was_shuffled = self.playback.shuffle
+
+            def play_and_capture() -> None:
+                if was_shuffled:
+                    self.soloist.ctl(["shuffle", "off"])
+                self.soloist.ctl(["play", uri])
+                time.sleep(2.0)
+                now_res = self.soloist.fetch_now()
+                q_res = self.soloist.fetch_queue(35)
+                if was_shuffled:
+                    self.soloist.ctl(["shuffle", "on"])
+                captured: list[Track] = []
+                if now_res.is_ok() and now_res.value.track:  # type: ignore[union-attr]
+                    captured.append(now_res.value.track)  # type: ignore[union-attr]
+                if q_res.is_ok():
+                    captured.extend(q_res.value)  # type: ignore[union-attr]
+                if captured:
+                    t_tuple = tuple(captured)
+                    save_pinned_tracks(uri, t_tuple)
+                    GLib.idle_add(self._on_pinned_captured, uri, t_tuple)
+
+            threading.Thread(target=play_and_capture, daemon=True).start()
+            return
+        if self.current_collection and self.current_collection.uri != "spotify:collection:tracks":
+            self._ctl_async(["play", self.current_collection.uri])
+        elif self.current_collection_tracks:
+            self._ctl_async(["play", self.current_collection_tracks[0].uri])
+
+    def _on_pinned_captured(self, uri: str, tracks: tuple[Track, ...]) -> bool:
+        if self.current_collection and self.current_collection.uri == uri:
+            self.col_sub.set_text(
+                f"Pinned • {len(tracks)} tracks cached ({current_iso_week()})"
+            )
+            self.current_collection_tracks = tracks
+            self._render_collection_tracks()
+        return False
+
+    def _on_search(self, *_) -> None:
+        raw = self.search_entry.get_text().strip()
+        if not raw:
+            return
+        uri = normalize_spotify_uri(raw)
+        if uri.startswith("spotify:"):
+            self._ctl_async(["play", uri])
+            return
+        if not self.web.is_authenticated():
+            self._open_setup_dialog(initial=False)
+            return
+
+        self.search_hero.set_text(f"Search: {raw}")
+        self.center_stack.set_visible_child_name("search")
+
+        if pl.kind == "pinned":
+            cached = load_pinned_tracks(pl.uri)
+            self.col_sub.set_text(
+                f"Pinned • {len(cached)} tracks cached ({current_iso_week()})"
+                if cached
+                else "Pinned • Click ▶ Play to load & cache this week's tracks"
+            )
+            self.current_collection_tracks = cached
+            self._render_collection_tracks()
+            return
+
+        def worker() -> None:
+            res = self.web.search(raw)
+            tracks, cols = res.unwrap_or(((), ()))
+            GLib.idle_add(self._on_search_results, tracks, cols)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_search_results(
+        self, tracks: tuple[Track, ...], cols: tuple[Playlist, ...]
+    ) -> bool:
+        for ch in self.search_col_box.get_children():
+            self.search_col_box.remove(ch)
+        for ch in self.search_track_list.get_children():
+            self.search_track_list.remove(ch)
+
+        for pl in cols[:6]:
+            btn = Gtk.Button(label=f"{pl.name} ({pl.kind})")
+            btn.get_style_context().add_class("card-btn")
+            btn.connect("clicked", lambda _b, p=pl: self._open_collection(p))
+            self.search_col_box.add(btn)
+        for idx, t in enumerate(tracks, 1):
+            self.search_track_list.add(self._make_track_row(idx, t))
+
+        self.search_col_box.show_all()
+        self.search_track_list.show_all()
+        return False
+
+    # --- Playback, Seek, Volume, LoopyLoop ---
+    def _on_play_pause(self, *_) -> None:
+        self._ctl_async(["pause" if self.playback.is_playing else "play"])
+
+    def _on_toggle_shuffle(self, *_) -> None:
+        self._ctl_async(["shuffle", "off" if self.playback.shuffle else "on"])
+
+    def _on_cycle_repeat(self, *_) -> None:
+        order = {"off": "context", "context": "track", "track": "off"}
+        nxt = order.get(self.playback.repeat, "off")
+        self._ctl_async(["repeat", nxt])
+
+    def _on_seek_changed(self, scale: Gtk.Scale) -> None:
+        if self._ignore_seek:
+            return
+        self._ctl_async(["seek", str(int(scale.get_value()))])
+
+    def _on_volume_changed(self, scale: Gtk.Scale) -> None:
+        if self._ignore_vol:
+            return
+        if self._vol_timer is not None:
+            GLib.source_remove(self._vol_timer)
+        val = int(round(scale.get_value()))
+        self._vol_timer = GLib.timeout_add(120, self._send_volume, val)
+
+    def _send_volume(self, val: int) -> bool:
+        self._vol_timer = None
+        self._ctl_async(["volume", str(val)])
+        return False
+
+    def _on_set_loop_a(self, *_) -> None:
+        self.loop = LoopRange(
+            a_ms=self.playback.position_ms,
+            b_ms=self.loop.b_ms,
+            enabled=self.loop.enabled,
+        )
+        self._refresh_loop_ui()
+
+    def _on_set_loop_b(self, *_) -> None:
+        b = self.playback.position_ms
+        a = self.loop.a_ms if self.loop.a_ms is not None else 0
+        self.loop = LoopRange(a_ms=a, b_ms=b, enabled=True if b > a + 250 else self.loop.enabled)
+        self._refresh_loop_ui()
+
+    def _on_toggle_loop(self, *_) -> None:
+        self.loop = LoopRange(a_ms=self.loop.a_ms, b_ms=self.loop.b_ms, enabled=not self.loop.enabled)
+        self._refresh_loop_ui()
+
+    def _on_clear_loop(self, *_) -> None:
+        self.loop = LoopRange()
+        self._refresh_loop_ui()
+
+    def _refresh_loop_ui(self) -> None:
+        ctx = self.loop_btn.get_style_context()
+        if self.loop.enabled:
+            ctx.add_class("loop-active")
+        else:
+            ctx.remove_class("loop-active")
+        a_txt = format_ms(self.loop.a_ms) if self.loop.a_ms is not None else "--"
+        b_txt = format_ms(self.loop.b_ms) if self.loop.b_ms is not None else "--"
+        self.loop_lbl.set_text("" if (a_txt == "--" and b_txt == "--") else f"{a_txt}→{b_txt}")
+
+    # --- Polling Loop ---
+    def _poll_loop(self) -> None:
+        tick = 0
+        while self.running:
+            err = self.soloist.poll_exit_error()
+            if err:
+                GLib.idle_add(self._show_soloist_error, err)
+                break
+
+            now_res = self.soloist.fetch_now()
+            if now_res.is_ok():
+                pb: PlaybackState = now_res.value  # type: ignore[union-attr]
+                target = should_loop_seek(pb, self.loop)
+                if target is not None and (time.monotonic() - self._last_loop_seek_ts) > 0.6:
+                    self._last_loop_seek_ts = time.monotonic()
+                    self.soloist.ctl(["seek", str(target)])
+                GLib.idle_add(self._apply_playback_ui, pb)
+            elif "not logged in" in str(getattr(now_res, "error", "")).lower():
+                GLib.idle_add(self._show_unpaired_hint)
+
+            if tick % 4 == 0:
+                q_res = self.soloist.fetch_queue(10)
+                if q_res.is_ok():
+                    GLib.idle_add(self._apply_queue_ui, q_res.value)  # type: ignore[arg-type]
+
+            tick += 1
+            time.sleep(0.35 if self.loop.enabled else 0.9)
+
+    def _show_unpaired_hint(self) -> bool:
+        self.now_title.set_text("Pair Soloist once")
+        self.now_artist.set_text(
+            f"Open Spotify on your phone (same Wi-Fi) → Connect → '{DEVICE_NAME}'"
+        )
+        return False
+
+    def _show_soloist_error(self, err: str) -> bool:
+        self.now_title.set_text("Soloist stopped")
+        self.now_artist.set_text(err.splitlines()[-1])
+        return False
+
+    def _apply_playback_ui(self, pb: PlaybackState) -> bool:
+        self.playback = pb
+        self.play_btn.set_label("⏸" if pb.is_playing else "▶")
+
+        shuf_ctx = self.shuf_btn.get_style_context()
+        if pb.shuffle:
+            shuf_ctx.add_class("pill-active")
+            self.shuf_btn.set_label("⇄ On")
+            self.shuf_btn.set_tooltip_text("Shuffle: On (click to turn off)")
+        else:
+            shuf_ctx.remove_class("pill-active")
+            self.shuf_btn.set_label("⇄ Off")
+            self.shuf_btn.set_tooltip_text("Shuffle: Off (click to turn on)")
+
+        rep_ctx = self.rep_btn.get_style_context()
+        rep_ctx.remove_class("pill-active")
+        rep_ctx.remove_class("loop-active")
+        if pb.repeat == "track":
+            rep_ctx.add_class("loop-active")
+            self.rep_btn.set_label("↻ 1")
+            self.rep_btn.set_tooltip_text("Repeat: This Song (click for Off)")
+        elif pb.repeat == "context":
+            rep_ctx.add_class("pill-active")
+            self.rep_btn.set_label("↻ All")
+            self.rep_btn.set_tooltip_text("Repeat: Playlist (click for This Song)")
+        else:
+            self.rep_btn.set_label("↻ Off")
+            self.rep_btn.set_tooltip_text("Repeat: Off (click for Playlist)")
+        if pb.track:
+            self.now_title.set_text(pb.track.name)
+            self.now_artist.set_text(pb.track.artists)
+            self.mini_title.set_text(pb.track.name)
+            self.mini_artist.set_text(pb.track.artists)
+            dur = pb.track.duration_ms
+            self.pos_lbl.set_text(format_ms(pb.position_ms))
+            self.dur_lbl.set_text(format_ms(dur))
+            if dur > 0:
+                self._ignore_seek = True
+                self.seek_scale.set_range(0, dur)
+                self.seek_scale.set_value(min(dur, pb.position_ms))
+                self._ignore_seek = False
+            if pb.track.uri and pb.track.uri != self._checked_liked_uri:
+                self._refresh_liked_status(pb.track.uri)
+            if pb.track.image_url and pb.track.image_url != self._current_art_url:
+                self._current_art_url = pb.track.image_url
+                self._load_image_into(pb.track.image_url, self.now_art, 240)
+                self._load_image_into(pb.track.image_url, self.mini_art, 44)
+        self._ignore_vol = True
+        self.vol_scale.set_value(pb.volume)
+        self._ignore_vol = False
+        return False
+
+    def _apply_queue_ui(self, tracks: tuple[Track, ...]) -> bool:
+        key = tuple((t.name, t.artists) for t in tracks)
+        if key == self._last_queue_key:
+            return False
+        self._last_queue_key = key
+
+        for ch in self.queue_list.get_children():
+            self.queue_list.remove(ch)
+        for t in tracks:
+            row = Gtk.ListBoxRow()
+            row._track = t  # type: ignore[attr-defined]
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            vbox.set_border_width(4)
+            row.add(vbox)
+
+            title = Gtk.Label(label=t.name)
+            title.set_xalign(0)
+            title.set_ellipsize(Pango.EllipsizeMode.END)
+            vbox.pack_start(title, False, False, 0)
+
+            if t.artists:
+                art = Gtk.Label(label=t.artists)
+                art.set_xalign(0)
+                art.set_ellipsize(Pango.EllipsizeMode.END)
+                art.get_style_context().add_class("subtext")
+                vbox.pack_start(art, False, False, 0)
+
+            self.queue_list.add(row)
+        self.queue_list.show_all()
+        return False
+
+    def _load_image_into(self, url: str, widget: Gtk.Image, size: int) -> None:
+        if pl.kind == "pinned":
+            cached = load_pinned_tracks(pl.uri)
+            self.col_sub.set_text(
+                f"Pinned • {len(cached)} tracks cached ({current_iso_week()})"
+                if cached
+                else "Pinned • Click ▶ Play to load & cache this week's tracks"
+            )
+            self.current_collection_tracks = cached
+            self._render_collection_tracks()
+            return
+
+        def worker() -> None:
+            res = fetch_cached_image(url)
+            if not res.is_ok():
+                return
+            pb = _pixbuf_from_bytes(res.value, size)  # type: ignore[arg-type]
+            if pb:
+                GLib.idle_add(widget.set_from_pixbuf, pb)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # --- Setup Dialog (Soloist API Key + Spotify Web API Client ID) ---
+    def _open_setup_dialog(self, initial: bool) -> None:
+        dialog = Gtk.Dialog(title="Light Spotify Setup", transient_for=self, flags=0)
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        area = dialog.get_content_area()
+        area.set_border_width(12)
+        area.set_spacing(8)
+
+        area.add(Gtk.Label(label="1. Spotify Soloist API Key (leave blank if already saved):"))
+        key_entry = Gtk.Entry()
+        key_entry.set_visibility(False)
+        key_entry.set_placeholder_text("Paste Soloist API key...")
+        area.add(key_entry)
+
+        area.add(Gtk.Label(label="2. Spotify Developer Client ID (for Library, Search & Art):"))
+        cid_entry = Gtk.Entry()
+        cid_entry.set_text(str(load_auth_config().get("client_id") or ""))
+        cid_entry.set_placeholder_text("Optional: paste Client ID (redirect http://127.0.0.1:8989/login)")
+        area.add(cid_entry)
+
+        dialog.show_all()
+        resp = dialog.run()
+        soloist_key = key_entry.get_text().strip()
+        client_id = cid_entry.get_text().strip()
+        dialog.destroy()
+
+        if resp != Gtk.ResponseType.OK:
+            return
+
+        if soloist_key:
+            save_soloist_api_key(soloist_key)
+        if client_id:
+            self._run_web_oauth(client_id)
+        if initial and soloist_key:
+            self.soloist.stop()
+            self.soloist.start()
+
+    def _run_web_oauth(self, client_id: str) -> None:
+        res = start_pkce_login(client_id)
+        if not res.is_ok():
+            self.home_status.set_text(f"OAuth start failed: {res.error}")  # type: ignore[union-attr]
+            return
+        url, done, box = res.value  # type: ignore[misc]
+        self.home_status.set_text("Waiting for browser authorization...")
+        webbrowser.open(url)
+
+        def wait_login() -> None:
+            done.wait(timeout=180)
+            fin = finish_pkce_login(box)
+            if fin.is_ok():
+                self.web.reload()
+                self._refresh_library_async()
+            else:
+                GLib.idle_add(
+                    self.home_status.set_text,
+                    f"Spotify login failed: {fin.error}",  # type: ignore[union-attr]
+                )
+
+        threading.Thread(target=wait_login, daemon=True).start()
+
+    def _on_close(self, *_) -> bool:
+        self.running = False
+        self.home_hero.stop()
+        self.col_hero.stop()
+        self.search_hero.stop()
+        if not self._detach_headless:
+            self.soloist.stop()
+        Gtk.main_quit()
+        return False
