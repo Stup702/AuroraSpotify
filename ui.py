@@ -30,6 +30,7 @@ from models import (  # noqa: E402
     normalize_spotify_uri,
     should_loop_seek,
 )
+from mpris import MprisService  # noqa: E402
 from soloist_client import (  # noqa: E402
     DEVICE_NAME,
     SoloistProcess,
@@ -374,6 +375,14 @@ class LightSpotifyApp(Gtk.Window):
         self._build_ui()
         self._render_library()
         self.connect("delete-event", self._on_close)
+        self.connect("key-press-event", self._on_key_press)
+
+        self.mpris = MprisService(
+            on_ctl=self._ctl_async,
+            on_raise=self.present,
+            on_quit=self._on_close,
+        )
+        self.mpris.start()
 
         if not has_soloist_api_key():
             self._open_setup_dialog(initial=True)
@@ -1422,6 +1431,21 @@ class LightSpotifyApp(Gtk.Window):
         return False
 
     # --- Playback, Seek, Volume, LoopyLoop ---
+    def _on_key_press(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
+        if isinstance(self.get_focus(), Gtk.Entry):
+            return False
+        key = event.keyval
+        if key in (Gdk.KEY_space, Gdk.KEY_AudioPlay, Gdk.KEY_AudioPause):
+            self._on_play_pause()
+            return True
+        if key == Gdk.KEY_AudioNext:
+            self._ctl_async(["next"])
+            return True
+        if key == Gdk.KEY_AudioPrev:
+            self._ctl_async(["prev"])
+            return True
+        return False
+
     def _on_play_pause(self, *_) -> None:
         self._ctl_async(["pause" if self.playback.is_playing else "play"])
 
@@ -1526,6 +1550,7 @@ class LightSpotifyApp(Gtk.Window):
 
     def _apply_playback_ui(self, pb: PlaybackState) -> bool:
         self.playback = pb
+        self.mpris.update(pb)
         self.play_icon.set_from_icon_name(
             "media-playback-pause-symbolic" if pb.is_playing else "media-playback-start-symbolic",
             Gtk.IconSize.BUTTON,
@@ -1696,6 +1721,7 @@ class LightSpotifyApp(Gtk.Window):
         self.home_hero.stop()
         self.col_hero.stop()
         self.search_hero.stop()
+        self.mpris.stop()
         if not self._detach_headless:
             self.soloist.stop()
         Gtk.main_quit()
