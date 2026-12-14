@@ -362,6 +362,7 @@ class LightSpotifyApp(Gtk.Window):
         self._current_track_liked = False
         self._checked_liked_uri = ""
         self._suppress_ui_updates = False
+        self._active_menu: Gtk.Menu | None = None
 
         self._last_loop_seek_ts = 0.0
         self._ignore_seek = False
@@ -468,6 +469,7 @@ class LightSpotifyApp(Gtk.Window):
 
         self.lib_list = Gtk.ListBox()
         self.lib_list.connect("row-activated", self._on_library_activated)
+        self.lib_list.connect("button-press-event", self._on_library_button_press)
         lib_scroll.add(self.lib_list)
 
         # Center Panel: Stack (Home / Playlist / Search)
@@ -748,6 +750,7 @@ class LightSpotifyApp(Gtk.Window):
         self.recent_list = Gtk.ListBox()
         self.recent_list.set_activate_on_single_click(False)
         self.recent_list.connect("row-activated", self._on_track_row_activated)
+        self.recent_list.connect("button-press-event", self._on_track_list_button_press)
         box.pack_start(self.recent_list, False, False, 0)
 
         self.center_stack.add_named(scroll, "home")
@@ -791,6 +794,7 @@ class LightSpotifyApp(Gtk.Window):
         self.col_track_list = Gtk.ListBox()
         self.col_track_list.set_activate_on_single_click(False)
         self.col_track_list.connect("row-activated", self._on_track_row_activated)
+        self.col_track_list.connect("button-press-event", self._on_track_list_button_press)
         scroll.add(self.col_track_list)
 
         self.center_stack.add_named(box, "collection")
@@ -815,6 +819,7 @@ class LightSpotifyApp(Gtk.Window):
         self.search_track_list = Gtk.ListBox()
         self.search_track_list.set_activate_on_single_click(False)
         self.search_track_list.connect("row-activated", self._on_track_row_activated)
+        self.search_track_list.connect("button-press-event", self._on_track_list_button_press)
         box.pack_start(self.search_track_list, False, False, 0)
 
         self.center_stack.add_named(scroll, "search")
@@ -900,9 +905,6 @@ class LightSpotifyApp(Gtk.Window):
             sub.set_ellipsize(Pango.EllipsizeMode.END)
             sub.get_style_context().add_class("subtext")
             vbox.pack_start(sub, False, False, 0)
-
-            if pl.kind == "pinned":
-                row.connect("button-press-event", self._on_pinned_right_click, pl)
 
             self.lib_list.add(row)
         self.lib_list.show_all()
@@ -991,16 +993,24 @@ class LightSpotifyApp(Gtk.Window):
             save_pinned(self.pinned)
             self._render_library()
 
-    def _on_pinned_right_click(
-        self, _widget: Gtk.Widget, event: Gdk.EventButton, pl: Playlist
+    def _on_library_button_press(
+        self, listbox: Gtk.ListBox, event: Gdk.EventButton
     ) -> bool:
         if event.button != 3:
             return False
+        row = listbox.get_row_at_y(int(event.y))
+        if not row:
+            return False
+        pl: Playlist | None = getattr(row, "_playlist", None)
+        if not pl or pl.kind != "pinned":
+            return False
+        listbox.select_row(row)
         menu = Gtk.Menu()
         item = Gtk.MenuItem(label=f'Unpin "{pl.name}"')
         item.connect("activate", lambda *_: self._unpin(pl.uri))
         menu.append(item)
         menu.show_all()
+        self._active_menu = menu
         menu.popup_at_pointer(event)
         return True
 
@@ -1224,6 +1234,43 @@ class LightSpotifyApp(Gtk.Window):
         dur.get_style_context().add_class("subtext")
         hbox.pack_end(dur, False, False, 0)
         return row
+
+    def _on_track_list_button_press(
+        self, listbox: Gtk.ListBox, event: Gdk.EventButton
+    ) -> bool:
+        if event.button != 3:
+            return False
+        row = listbox.get_row_at_y(int(event.y))
+        if not row:
+            return False
+        t: Track | None = getattr(row, "_track", None)
+        if not t:
+            return False
+        listbox.select_row(row)
+        menu = Gtk.Menu()
+        q_item = Gtk.MenuItem(label="Add to Queue")
+        q_item.connect("activate", lambda *_: self._add_track_to_queue(t))
+        menu.append(q_item)
+        menu.show_all()
+        self._active_menu = menu
+        menu.popup_at_pointer(event)
+        return True
+
+    def _add_track_to_queue(self, t: Track) -> None:
+        def worker() -> None:
+            uri = t.uri
+            if not uri and t.name and self.web.is_authenticated():
+                res = self.web.search(f"{t.name} {t.artists}".strip())
+                tracks, _ = res.unwrap_or(((), ()))
+                if tracks:
+                    uri = tracks[0].uri
+            if uri:
+                self.soloist.ctl(["add-to-queue", uri])
+                q_res = self.soloist.fetch_queue(10)
+                if q_res.is_ok():
+                    GLib.idle_add(self._apply_queue_ui, q_res.value)  # type: ignore[arg-type]
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_track_row_activated(self, box: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
         t: Track | None = getattr(row, "_track", None)
