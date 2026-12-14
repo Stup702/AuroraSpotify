@@ -161,11 +161,14 @@ def load_pinned_tracks(uri: str) -> tuple[Track, ...]:
                 uri=str(t.get("uri") or ""),
                 name=str(t.get("name") or ""),
                 artists=str(t.get("artists") or ""),
+                album=str(t.get("album") or ""),
+                duration_ms=int(t.get("duration_ms") or 0),
+                image_url=str(t.get("image_url") or ""),
             )
             for t in (entry.get("tracks") or [])
             if isinstance(t, dict) and t.get("name")
         )
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, ValueError):
         return ()
 
 
@@ -180,7 +183,17 @@ def save_pinned_tracks(uri: str, tracks: tuple[Track, ...]) -> None:
                     raw = loaded
         raw[uri] = {
             "week": current_iso_week(),
-            "tracks": [{"uri": t.uri, "name": t.name, "artists": t.artists} for t in tracks],
+            "tracks": [
+                {
+                    "uri": t.uri,
+                    "name": t.name,
+                    "artists": t.artists,
+                    "album": t.album,
+                    "duration_ms": t.duration_ms,
+                    "image_url": t.image_url,
+                }
+                for t in tracks
+            ],
         }
         with open(PINNED_TRACKS_FILE, "w", encoding="utf-8") as f:
             json.dump(raw, f, indent=2)
@@ -1535,6 +1548,10 @@ class LightSpotifyApp(Gtk.Window):
             )
             self.current_collection_tracks = cached
             self._render_collection_tracks()
+            if cached and self.web.is_authenticated() and any(
+                not (t.uri and t.duration_ms and t.image_url) for t in cached
+            ):
+                self._enrich_pinned_tracks_async(pl.uri, cached)
             return
 
         if pl.kind == "liked":
@@ -1745,63 +1762,39 @@ class LightSpotifyApp(Gtk.Window):
             self._mark_collection_played(self.current_collection)
             if self.current_collection and self.current_collection.kind == "pinned":
                 pl_uri = self.current_collection.uri
-                try:
-                    idx = self.current_collection_tracks.index(t)
-                except ValueError:
-                    idx = -1
-                if idx >= 0:
-                    def _match_track_idx(cur_t: Track | None) -> int:
-                        if not cur_t:
-                            return -1
-                        for i, ct in enumerate(self.current_collection_tracks):
-                            if (ct.uri and ct.uri == cur_t.uri) or (
-                                ct.name.lower() == cur_t.name.lower()
-                                and ct.artists.lower() == cur_t.artists.lower()
-                            ):
-                                return i
-                        return -1
+                tracks_snapshot = self.current_collection_tracks
 
-                    def play_pinned_at_index() -> None:
-                        saved_vol = self.playback.volume
-                        self._suppress_ui_updates = True
-                        try:
-                            if saved_vol > 0:
-                                self.soloist.ctl(["volume", "0"])
-                            self.soloist.ctl(["shuffle", "off"])
-                            now_res = self.soloist.fetch_now()
-                            cur_pb = now_res.value if now_res.is_ok() else self.playback  # type: ignore[union-attr]
-                            cur_idx = _match_track_idx(cur_pb.track)
-                            if cur_idx < 0:
-                                self.soloist.ctl(["play", pl_uri])
-                                time.sleep(1.3)
+                def play_pinned_track() -> None:
+                    target_uri = t.uri
+                    if not target_uri and t.name and self.web.is_authenticated():
+                        s_res = self.web.search(f"{t.name} {t.artists}".strip())
+                        s_tracks, _ = s_res.unwrap_or(((), ()))
+                        if s_tracks and s_tracks[0].uri:
+                            target_uri = s_tracks[0].uri
+                            updated = tuple(
+                                Track(
+                                    uri=target_uri if ct == t else ct.uri,
+                                    name=ct.name,
+                                    artists=ct.artists,
+                                    album=ct.album,
+                                    duration_ms=ct.duration_ms,
+                                    image_url=ct.image_url,
+                                )
+                                for ct in tracks_snapshot
+                            )
+                            save_pinned_tracks(pl_uri, updated)
+                            GLib.idle_add(self._on_pinned_captured, pl_uri, updated)
+                    if not target_uri:
+                        return
+                    self.soloist.ctl(["activate"])
+                    if self.web.is_authenticated():
+                        res = self.web.play_context(context_uri=pl_uri, offset_uri=target_uri)
+                        if res.is_ok():
+                            return
+                    self.soloist.ctl(["play", target_uri])
 
-                            for _ in range(len(self.current_collection_tracks) + 5):
-                                now_res = self.soloist.fetch_now()
-                                if not now_res.is_ok():
-                                    time.sleep(0.2)
-                                    continue
-                                cur_pb = now_res.value  # type: ignore[union-attr]
-                                cur_idx = _match_track_idx(cur_pb.track)
-                                if cur_idx == idx:
-                                    if not cur_pb.is_playing:
-                                        self.soloist.ctl(["play"])
-                                    break
-                                if cur_idx < 0 or cur_idx < idx:
-                                    self.soloist.ctl(["next"])
-                                else:
-                                    if cur_pb.position_ms > 2500:
-                                        self.soloist.ctl(["prev"])
-                                        time.sleep(0.1)
-                                    self.soloist.ctl(["prev"])
-                                time.sleep(0.22)
-                            time.sleep(0.2)
-                        finally:
-                            if saved_vol > 0:
-                                self.soloist.ctl(["volume", str(saved_vol)])
-                            self._suppress_ui_updates = False
-
-                    threading.Thread(target=play_pinned_at_index, daemon=True).start()
-                    return
+                threading.Thread(target=play_pinned_track, daemon=True).start()
+                return
         if t.uri:
             if (
                 box is self.col_track_list
@@ -1945,6 +1938,39 @@ class LightSpotifyApp(Gtk.Window):
                 self._ctl_async(["play", tracks_snapshot[0].uri])
             self._update_col_play_button()
             self._render_library()
+
+    def _enrich_pinned_tracks_async(self, pl_uri: str, tracks: tuple[Track, ...]) -> None:
+        def worker() -> None:
+            enriched: list[Track] = []
+            changed = False
+            for t in tracks:
+                if t.uri and t.duration_ms > 0 and t.image_url:
+                    enriched.append(t)
+                    continue
+                res = self.web.search(f"{t.name} {t.artists}".strip())
+                s_tracks, _ = res.unwrap_or(((), ()))
+                if s_tracks:
+                    m = s_tracks[0]
+                    enriched.append(
+                        Track(
+                            uri=m.uri or t.uri,
+                            name=t.name or m.name,
+                            artists=t.artists or m.artists,
+                            album=m.album or t.album,
+                            duration_ms=m.duration_ms or t.duration_ms,
+                            image_url=m.image_url or t.image_url,
+                        )
+                    )
+                    changed = True
+                else:
+                    enriched.append(t)
+                time.sleep(0.05)
+            if changed:
+                final = tuple(enriched)
+                save_pinned_tracks(pl_uri, final)
+                GLib.idle_add(self._on_pinned_captured, pl_uri, final)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_pinned_captured(self, uri: str, tracks: tuple[Track, ...]) -> bool:
         if self.current_collection and self.current_collection.uri == uri:
