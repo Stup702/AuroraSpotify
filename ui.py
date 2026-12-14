@@ -38,6 +38,7 @@ from soloist_client import (  # noqa: E402
     check_soloist_expiry,
     has_soloist_api_key,
     save_soloist_api_key,
+    stream_ws_events,
 )
 from spotify_api import (  # noqa: E402
     CACHE_DIR,
@@ -353,7 +354,7 @@ class AuroraHeroLabel(Gtk.DrawingArea):
         self._c3 = _hex_to_rgb(theme.button)         # #4dffc3 aurora mint
         self.set_size_request(-1, font_size + 22)
         self.connect("draw", self._on_draw)
-        self._timer_id = GLib.timeout_add(45, self._tick)
+        self._timer_id = GLib.timeout_add(100, self._tick)
 
     def set_text(self, text: str) -> None:
         if text != self._text:
@@ -366,8 +367,10 @@ class AuroraHeroLabel(Gtk.DrawingArea):
             self._timer_id = 0
 
     def _tick(self) -> bool:
-        if self.get_mapped():
-            self._phase = (self._phase + 0.03) % (2.0 * math.pi)
+        top = self.get_toplevel()
+        active = isinstance(top, Gtk.Window) and top.is_active()
+        if self.get_mapped() and active:
+            self._phase = (self._phase + 0.06) % (2.0 * math.pi)
             self.queue_draw()
         return True
 
@@ -438,6 +441,11 @@ class LightSpotifyApp(Gtk.Window):
         self._active_menu: Gtk.Menu | None = None
         self._col_render_limit = 200
         self._last_recent_refresh = 0.0
+        self._stop_event = threading.Event()
+        self._pos_anchor_ms = 0
+        self._pos_ts_ms = 0
+        self._pos_speed = 0.0
+        self._last_queue_track_uri = ""
 
         self._last_loop_seek_ts = 0.0
         self._ignore_seek = False
@@ -466,7 +474,8 @@ class LightSpotifyApp(Gtk.Window):
             self.now_title.set_text("Soloist missing")
             self.now_artist.set_text(start_res.error)  # type: ignore[union-attr]
 
-        threading.Thread(target=self._poll_loop, daemon=True).start()
+        threading.Thread(target=self._ws_loop, daemon=True).start()
+        GLib.timeout_add(350, self._on_progress_tick)
         threading.Thread(target=self._check_expiry_async, daemon=True).start()
         if self.web.is_authenticated():
             self._refresh_library_async()
@@ -1841,34 +1850,58 @@ class LightSpotifyApp(Gtk.Window):
         b_txt = format_ms(self.loop.b_ms) if self.loop.b_ms is not None else "--"
         self.loop_lbl.set_text("" if (a_txt == "--" and b_txt == "--") else f"{a_txt}→{b_txt}")
 
-    # --- Polling Loop ---
-    def _poll_loop(self) -> None:
-        tick = 0
-        while self.running:
-            err = self.soloist.poll_exit_error()
-            if err:
-                GLib.idle_add(self._show_soloist_error, err)
-                break
+    # --- WebSocket Stream + Local Position Interpolation ---
+    def _ws_loop(self) -> None:
+        def on_playback(pb: PlaybackState, anchor_ms: int, ts_ms: int, speed: float) -> None:
+            self._pos_anchor_ms = anchor_ms
+            self._pos_ts_ms = ts_ms
+            self._pos_speed = speed
+            GLib.idle_add(self._apply_playback_ui, pb)
 
-            if not self._suppress_ui_updates:
-                now_res = self.soloist.fetch_now()
-                if now_res.is_ok():
-                    pb: PlaybackState = now_res.value  # type: ignore[union-attr]
-                    target = should_loop_seek(pb, self.loop)
-                    if target is not None and (time.monotonic() - self._last_loop_seek_ts) > 0.6:
-                        self._last_loop_seek_ts = time.monotonic()
-                        self.soloist.ctl(["seek", str(target)])
-                    GLib.idle_add(self._apply_playback_ui, pb)
-                elif "not logged in" in str(getattr(now_res, "error", "")).lower():
-                    GLib.idle_add(self._show_unpaired_hint)
+        def on_unpaired() -> None:
+            GLib.idle_add(self._show_unpaired_hint)
 
-                if tick % 4 == 0:
-                    q_res = self.soloist.fetch_queue(10)
-                    if q_res.is_ok():
-                        GLib.idle_add(self._apply_queue_ui, q_res.value)  # type: ignore[arg-type]
+        stream_ws_events(
+            self.soloist.data_dir,
+            self._stop_event,
+            on_playback,
+            on_unpaired,
+        )
 
-            tick += 1
-            time.sleep(0.35 if self.loop.enabled else 0.9)
+    def _on_progress_tick(self) -> bool:
+        if not self.running:
+            return False
+        err = self.soloist.poll_exit_error()
+        if err:
+            self._show_soloist_error(err)
+            return False
+        if self._suppress_ui_updates or not self.playback.track:
+            return True
+        if self.playback.is_playing and self._pos_ts_ms > 0 and self._pos_speed > 0:
+            elapsed = max(0, int(time.time() * 1000) - self._pos_ts_ms)
+            pos = self._pos_anchor_ms + int(elapsed * self._pos_speed)
+            dur = self.playback.track.duration_ms
+            if dur > 0:
+                pos = min(pos, dur)
+            self.playback = PlaybackState(
+                is_playing=self.playback.is_playing,
+                track=self.playback.track,
+                position_ms=pos,
+                volume=self.playback.volume,
+                shuffle=self.playback.shuffle,
+                repeat=self.playback.repeat,
+                connected=self.playback.connected,
+            )
+            target = should_loop_seek(self.playback, self.loop)
+            if target is not None and (time.monotonic() - self._last_loop_seek_ts) > 0.6:
+                self._last_loop_seek_ts = time.monotonic()
+                self._ctl_async(["seek", str(target)])
+            self.pos_lbl.set_text(format_ms(pos))
+            if dur > 0:
+                self._ignore_seek = True
+                self.seek_scale.set_value(min(dur, pos))
+                self._ignore_seek = False
+        return True
 
     def _show_unpaired_hint(self) -> bool:
         self.now_title.set_text("Pair Soloist once")
@@ -1883,6 +1916,8 @@ class LightSpotifyApp(Gtk.Window):
         return False
 
     def _apply_playback_ui(self, pb: PlaybackState) -> bool:
+        if self._suppress_ui_updates:
+            return False
         self.playback = pb
         self.mpris.update(pb)
         self.play_icon.set_from_icon_name(
@@ -1938,6 +1973,9 @@ class LightSpotifyApp(Gtk.Window):
                 self._refresh_liked_status(pb.track.uri)
                 if self.web.is_authenticated():
                     self._refresh_recent_async()
+            if pb.track.uri and pb.track.uri != self._last_queue_track_uri:
+                self._last_queue_track_uri = pb.track.uri
+                threading.Thread(target=self._refresh_queue_once, daemon=True).start()
             if pb.track.image_url and pb.track.image_url != self._current_art_url:
                 self._current_art_url = pb.track.image_url
                 self._load_image_into(pb.track.image_url, self.now_art, 240)
@@ -1946,6 +1984,11 @@ class LightSpotifyApp(Gtk.Window):
         self.vol_scale.set_value(pb.volume)
         self._ignore_vol = False
         return False
+
+    def _refresh_queue_once(self) -> None:
+        q_res = self.soloist.fetch_queue(10)
+        if q_res.is_ok():
+            GLib.idle_add(self._apply_queue_ui, q_res.value)  # type: ignore[arg-type]
 
     def _apply_queue_ui(self, tracks: tuple[Track, ...]) -> bool:
         key = tuple((t.name, t.artists) for t in tracks)
@@ -2062,6 +2105,7 @@ class LightSpotifyApp(Gtk.Window):
 
     def _on_close(self, *_) -> bool:
         self.running = False
+        self._stop_event.set()
         self.home_hero.stop()
         self.col_hero.stop()
         self.search_hero.stop()

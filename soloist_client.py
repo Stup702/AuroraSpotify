@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import json
 import os
 import re
 import signal
+import socket
+import struct
 import subprocess
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from models import Err, Ok, PlaybackState, Result, Track
 
@@ -341,3 +345,126 @@ class SoloistProcess:
             if title:
                 tracks.append(Track(uri=uri_match, name=title, artists=artist))
         return Ok(tuple(tracks))
+
+
+def _ws_recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("WebSocket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes = b"") -> None:
+    mask = os.urandom(4)
+    length = len(payload)
+    header = bytearray([0x80 | opcode])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    header.extend(mask)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes(header) + masked)
+
+
+def _ws_read_frame(sock: socket.socket) -> tuple[int, bytes]:
+    b1, b2 = _ws_recv_exact(sock, 2)
+    opcode = b1 & 0x0F
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _ws_recv_exact(sock, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _ws_recv_exact(sock, 8))[0]
+    if b2 & 0x80:
+        mask = _ws_recv_exact(sock, 4)
+        raw = _ws_recv_exact(sock, length)
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(raw))
+    else:
+        payload = _ws_recv_exact(sock, length)
+    return opcode, payload
+
+
+def stream_ws_events(
+    data_dir: str,
+    stop_event: threading.Event,
+    on_playback: Callable[[PlaybackState, int, int, float], None],
+    on_unpaired: Callable[[], None],
+) -> None:
+    """Persistent push-based WebSocket listener for Soloist playback_state and auth_state."""
+    addr_file = os.path.join(data_dir, "ws.addr")
+    port_file = os.path.join(data_dir, "ws.port")
+
+    while not stop_event.is_set():
+        if not (os.path.isfile(addr_file) and os.path.isfile(port_file)):
+            stop_event.wait(0.5)
+            continue
+        try:
+            host = open(addr_file, "r", encoding="utf-8").read().strip() or "127.0.0.1"
+            port = int(open(port_file, "r", encoding="utf-8").read().strip())
+        except (OSError, ValueError):
+            stop_event.wait(0.5)
+            continue
+
+        sock: socket.socket | None = None
+        try:
+            sock = socket.create_connection((host, port), timeout=5.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET / HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            sock.sendall(req.encode("ascii"))
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise EOFError("Handshake failed")
+                buf += chunk
+            sock.settimeout(None)
+
+            while not stop_event.is_set():
+                opcode, payload = _ws_read_frame(sock)
+                if opcode == 0x8:
+                    break
+                if opcode == 0x9:
+                    _ws_send_frame(sock, 0xA, payload)
+                    continue
+                if opcode != 0x1:
+                    continue
+                msg = payload.decode("utf-8", errors="replace")
+                try:
+                    obj = json.loads(msg)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                mtype = obj.get("type")
+                if mtype == "auth_state" and not obj.get("logged_in"):
+                    on_unpaired()
+                elif mtype == "playback_state":
+                    res = decode_now_json(msg)
+                    if res.is_ok():
+                        pos_obj = obj.get("position") or {}
+                        anchor_ms = int(pos_obj.get("position_ms") or 0) if isinstance(pos_obj, dict) else 0
+                        ts_ms = int(pos_obj.get("timestamp_ms") or 0) if isinstance(pos_obj, dict) else 0
+                        speed = float(pos_obj.get("speed") or 0) if isinstance(pos_obj, dict) else 0.0
+                        on_playback(res.value, anchor_ms, ts_ms, speed)  # type: ignore[arg-type]
+        except (OSError, EOFError, struct.error):
+            stop_event.wait(0.8)
+        finally:
+            if sock:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
