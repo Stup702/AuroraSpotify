@@ -1401,16 +1401,16 @@ class LightSpotifyApp(Gtk.Window):
                 except ValueError:
                     idx = -1
                 if idx >= 0:
-                    curr_idx = -1
-                    cur = self.playback.track
-                    if cur:
+                    def _match_track_idx(cur_t: Track | None) -> int:
+                        if not cur_t:
+                            return -1
                         for i, ct in enumerate(self.current_collection_tracks):
-                            if (ct.uri and ct.uri == cur.uri) or (
-                                ct.name.lower() == cur.name.lower()
-                                and ct.artists.lower() == cur.artists.lower()
+                            if (ct.uri and ct.uri == cur_t.uri) or (
+                                ct.name.lower() == cur_t.name.lower()
+                                and ct.artists.lower() == cur_t.artists.lower()
                             ):
-                                curr_idx = i
-                                break
+                                return i
+                        return -1
 
                     def play_pinned_at_index() -> None:
                         saved_vol = self.playback.volume
@@ -1419,22 +1419,33 @@ class LightSpotifyApp(Gtk.Window):
                             if saved_vol > 0:
                                 self.soloist.ctl(["volume", "0"])
                             self.soloist.ctl(["shuffle", "off"])
-                            if curr_idx >= 0:
-                                diff = idx - curr_idx
-                                cmd = "next" if diff > 0 else "prev"
-                                for _ in range(abs(diff)):
-                                    self.soloist.ctl([cmd])
-                                    time.sleep(0.12)
-                                if diff == 0 and not self.playback.is_playing:
-                                    self.soloist.ctl(["play"])
-                            else:
+                            now_res = self.soloist.fetch_now()
+                            cur_pb = now_res.value if now_res.is_ok() else self.playback  # type: ignore[union-attr]
+                            cur_idx = _match_track_idx(cur_pb.track)
+                            if cur_idx < 0:
                                 self.soloist.ctl(["play", pl_uri])
-                                if idx > 0:
-                                    time.sleep(1.4)
-                                    for _ in range(idx):
-                                        self.soloist.ctl(["next"])
-                                        time.sleep(0.12)
-                            time.sleep(0.25)
+                                time.sleep(1.3)
+
+                            for _ in range(len(self.current_collection_tracks) + 5):
+                                now_res = self.soloist.fetch_now()
+                                if not now_res.is_ok():
+                                    time.sleep(0.2)
+                                    continue
+                                cur_pb = now_res.value  # type: ignore[union-attr]
+                                cur_idx = _match_track_idx(cur_pb.track)
+                                if cur_idx == idx:
+                                    if not cur_pb.is_playing:
+                                        self.soloist.ctl(["play"])
+                                    break
+                                if cur_idx < 0 or cur_idx < idx:
+                                    self.soloist.ctl(["next"])
+                                else:
+                                    if cur_pb.position_ms > 2500:
+                                        self.soloist.ctl(["prev"])
+                                        time.sleep(0.1)
+                                    self.soloist.ctl(["prev"])
+                                time.sleep(0.22)
+                            time.sleep(0.2)
                         finally:
                             if saved_vol > 0:
                                 self.soloist.ctl(["volume", str(saved_vol)])
