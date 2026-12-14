@@ -325,6 +325,12 @@ def build_css(t: Theme) -> str:
         background-image: none;
         background-color: {t.tab_active};
     }}
+    button.compact-btn {{
+        padding: 2px 6px;
+        min-height: 24px;
+        min-width: 24px;
+        font-size: 12px;
+    }}
     .subtext {{
         color: {t.subtext};
         font-size: 12px;
@@ -679,6 +685,7 @@ class LightSpotifyApp(Gtk.Window):
 
         q_scroll = Gtk.ScrolledWindow()
         q_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        q_scroll.set_min_content_height(140)
         right.pack_start(q_scroll, True, True, 0)
         self.queue_list = Gtk.ListBox()
         self.queue_list.set_activate_on_single_click(False)
@@ -785,31 +792,39 @@ class LightSpotifyApp(Gtk.Window):
         seek_box.pack_start(self.dur_lbl, False, False, 0)
 
         # Right: LoopyLoop + Activate + Volume
-        right_ctl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        right_ctl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         bar.pack_end(right_ctl, False, False, 0)
 
         btn_a = Gtk.Button(label="A")
+        btn_a.set_size_request(28, 28)
+        btn_a.get_style_context().add_class("compact-btn")
         btn_a.set_tooltip_text("LoopyLoop: Set start point A at current time")
         btn_a.connect("clicked", self._on_set_loop_a)
         right_ctl.pack_start(btn_a, False, False, 0)
 
         btn_b = Gtk.Button(label="B")
+        btn_b.set_size_request(28, 28)
+        btn_b.get_style_context().add_class("compact-btn")
         btn_b.set_tooltip_text("LoopyLoop: Set end point B at current time")
         btn_b.connect("clicked", self._on_set_loop_b)
         right_ctl.pack_start(btn_b, False, False, 0)
 
         self.loop_btn = Gtk.Button(label="Loop")
+        self.loop_btn.set_size_request(46, 28)
+        self.loop_btn.get_style_context().add_class("compact-btn")
         self.loop_btn.set_tooltip_text("Toggle A-B LoopyLoop")
         self.loop_btn.connect("clicked", self._on_toggle_loop)
         right_ctl.pack_start(self.loop_btn, False, False, 0)
 
         btn_clr = Gtk.Button(label="×")
+        btn_clr.set_size_request(26, 28)
+        btn_clr.get_style_context().add_class("compact-btn")
         btn_clr.set_tooltip_text("Clear LoopyLoop A-B markers")
         btn_clr.connect("clicked", self._on_clear_loop)
         right_ctl.pack_start(btn_clr, False, False, 0)
 
         self.loop_lbl = Gtk.Label(label="")
-        self.loop_lbl.set_size_request(74, -1)
+        self.loop_lbl.set_size_request(64, -1)
         self.loop_lbl.get_style_context().add_class("subtext")
         right_ctl.pack_start(self.loop_lbl, False, False, 0)
 
@@ -924,10 +939,10 @@ class LightSpotifyApp(Gtk.Window):
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         meta.pack_start(actions, False, False, 4)
-        play_col_btn = Gtk.Button(label="▶ Play")
-        play_col_btn.get_style_context().add_class("accent-btn")
-        play_col_btn.connect("clicked", self._on_play_current_collection)
-        actions.pack_start(play_col_btn, False, False, 0)
+        self.play_col_btn = Gtk.Button(label="▶ Play")
+        self.play_col_btn.get_style_context().add_class("accent-btn")
+        self.play_col_btn.connect("clicked", self._on_play_current_collection)
+        actions.pack_start(self.play_col_btn, False, False, 0)
 
         self.col_filter_entry = Gtk.Entry()
         self.col_filter_entry.set_placeholder_text("Filter tracks in view...")
@@ -1038,6 +1053,28 @@ class LightSpotifyApp(Gtk.Window):
         self._render_home()
         return False
 
+    def _is_collection_active(self, pl: Playlist | None) -> bool:
+        if not pl:
+            return False
+        ctx_uri = self.playback.context_uri
+        if ctx_uri and pl.uri:
+            if pl.uri == ctx_uri or pl.uri.split(":")[-1] == ctx_uri.split(":")[-1]:
+                return True
+        if pl.kind == "liked":
+            return (
+                self.playback.context_name.lower() == "liked songs"
+                or (self._local_liked_playing and not ctx_uri)
+            )
+        return False
+
+    def _update_col_play_button(self) -> None:
+        if self._is_collection_active(self.current_collection):
+            self.play_col_btn.set_label(
+                "⏸ Playing" if self.playback.is_playing else "▶ Paused"
+            )
+        else:
+            self.play_col_btn.set_label("▶ Play")
+
     def _render_library(self) -> None:
         for child in self.lib_list.get_children():
             self.lib_list.remove(child)
@@ -1076,16 +1113,7 @@ class LightSpotifyApp(Gtk.Window):
             lbl = Gtk.Label(label=pl.name)
             lbl.set_xalign(0)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            is_active_pl = (
-                bool(self.playback.context_uri and pl.uri == self.playback.context_uri)
-                or (
-                    pl.kind == "liked"
-                    and (
-                        self.playback.context_name.lower() == "liked songs"
-                        or (self._local_liked_playing and not self.playback.context_uri)
-                    )
-                )
-            )
+            is_active_pl = self._is_collection_active(pl)
             if is_active_pl:
                 lbl.get_style_context().add_class("playing-title")
             vbox.pack_start(lbl, False, False, 0)
@@ -1413,6 +1441,7 @@ class LightSpotifyApp(Gtk.Window):
     def _open_collection(self, pl: Playlist) -> None:
         self._col_render_limit = 200
         self.current_collection = pl
+        self._update_col_play_button()
         self.col_hero.set_text(pl.name)
         self.col_sub.set_text(f"{pl.kind.title()} • {pl.owner}")
         self.col_filter_entry.set_text("")
@@ -1707,6 +1736,9 @@ class LightSpotifyApp(Gtk.Window):
             threading.Thread(target=resolve_and_play, daemon=True).start()
 
     def _on_play_current_collection(self, *_) -> None:
+        if self._is_collection_active(self.current_collection):
+            self._on_play_pause()
+            return
         self._mark_collection_played(self.current_collection)
         if self.current_collection and self.current_collection.kind == "pinned":
             uri = self.current_collection.uri
@@ -2037,6 +2069,7 @@ class LightSpotifyApp(Gtk.Window):
 
         if pb.context_uri:
             self._local_liked_playing = False
+        self._update_col_play_button()
         ctx_key = (pb.context_uri, pb.context_name, pb.is_playing, self._local_liked_playing)
         if ctx_key != self._last_playing_ctx:
             self._last_playing_ctx = ctx_key
@@ -2047,6 +2080,14 @@ class LightSpotifyApp(Gtk.Window):
         q_res = self.soloist.fetch_queue(10)
         if q_res.is_ok():
             GLib.idle_add(self._apply_queue_ui, q_res.value)  # type: ignore[arg-type]
+        # Soloist often pre-buffers only ~3 tracks immediately on context switch;
+        # re-check shortly after so the full queue appears.
+        time.sleep(1.5)
+        if not self.running:
+            return
+        q_res2 = self.soloist.fetch_queue(10)
+        if q_res2.is_ok():
+            GLib.idle_add(self._apply_queue_ui, q_res2.value)  # type: ignore[arg-type]
 
     def _apply_queue_ui(self, tracks: tuple[Track, ...]) -> bool:
         key = tuple((t.name, t.artists) for t in tracks)
