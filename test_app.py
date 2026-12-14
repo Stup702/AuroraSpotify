@@ -1,5 +1,6 @@
 """Unit tests for pure functional models and decoders."""
 
+import datetime
 import sys
 import unittest
 
@@ -13,7 +14,11 @@ from models import (  # noqa: E402
     parse_color_ini,
     should_loop_seek,
 )
-from soloist_client import decode_now_json  # noqa: E402
+from soloist_client import (  # noqa: E402
+    decode_now_json,
+    parse_soloist_build_date,
+    soloist_days_remaining,
+)
 
 
 class TestModels(unittest.TestCase):
@@ -76,6 +81,14 @@ class TestModels(unittest.TestCase):
     def test_decode_invalid_json(self) -> None:
         res = decode_now_json("{bad")
         self.assertFalse(res.is_ok())
+
+    def test_soloist_expiry_parser(self) -> None:
+        bdate = parse_soloist_build_date(
+            "soloist 2.0.0.26 build 1797228068 (20261214) (g9ed23c064a) (linux/x86_64)"
+        )
+        self.assertEqual(bdate, datetime.date(2026, 12, 14))
+        self.assertEqual(soloist_days_remaining(bdate, datetime.date(2026, 12, 14)), 90)  # type: ignore[arg-type]
+        self.assertEqual(soloist_days_remaining(bdate, datetime.date(2027, 3, 10)), 4)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

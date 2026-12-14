@@ -35,6 +35,7 @@ from mpris import MprisService  # noqa: E402
 from soloist_client import (  # noqa: E402
     DEVICE_NAME,
     SoloistProcess,
+    check_soloist_expiry,
     has_soloist_api_key,
     save_soloist_api_key,
 )
@@ -465,6 +466,7 @@ class LightSpotifyApp(Gtk.Window):
             self.now_artist.set_text(start_res.error)  # type: ignore[union-attr]
 
         threading.Thread(target=self._poll_loop, daemon=True).start()
+        threading.Thread(target=self._check_expiry_async, daemon=True).start()
         if self.web.is_authenticated():
             self._refresh_library_async()
 
@@ -939,6 +941,16 @@ class LightSpotifyApp(Gtk.Window):
     # --- Async Data & Actions ---
     def _ctl_async(self, args: list[str]) -> None:
         threading.Thread(target=lambda: self.soloist.ctl(args), daemon=True).start()
+
+    def _check_expiry_async(self) -> None:
+        days = check_soloist_expiry()
+        if days is not None and days <= 10:
+            msg = (
+                "Soloist binary has expired — download a fresh build from developer.spotify.com/documentation/soloist"
+                if days <= 0
+                else f"Heads up: Soloist binary expires in {days} day(s) — update from developer.spotify.com/documentation/soloist"
+            )
+            GLib.idle_add(self.home_status.set_text, msg)
 
     def _refresh_library_async(self) -> None:
         def worker() -> None:

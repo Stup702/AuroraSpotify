@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -14,6 +16,39 @@ from models import Err, Ok, PlaybackState, Result, Track
 SOLOIST_BIN = os.path.expanduser("~/.local/bin/soloist")
 SOLOIST_DATA_DIR = os.path.expanduser("~/.local/share/soloist")
 DEVICE_NAME = "light_spotify_app"
+
+
+def parse_soloist_build_date(version_text: str) -> datetime.date | None:
+    """Extract (YYYYMMDD) build date from `soloist -V` output."""
+    match = re.search(r"\((\d{8})\)", version_text)
+    if not match:
+        return None
+    try:
+        return datetime.datetime.strptime(match.group(1), "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def soloist_days_remaining(
+    build_date: datetime.date, today: datetime.date | None = None
+) -> int:
+    ref = today or datetime.date.today()
+    return 90 - (ref - build_date).days
+
+
+def check_soloist_expiry() -> int | None:
+    if not os.path.isfile(SOLOIST_BIN):
+        return None
+    try:
+        res = subprocess.run(
+            [SOLOIST_BIN, "-V"], capture_output=True, text=True, timeout=3
+        )
+        if res.returncode != 0:
+            return None
+        bdate = parse_soloist_build_date(res.stdout)
+        return soloist_days_remaining(bdate) if bdate else None
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def has_soloist_api_key(data_dir: str = SOLOIST_DATA_DIR) -> bool:
