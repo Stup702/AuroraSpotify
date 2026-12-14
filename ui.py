@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import datetime
 import json
 import math
@@ -21,6 +22,7 @@ gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
+from aurora_wave import AuroraWaveBackdrop  # noqa: E402
 from models import (  # noqa: E402
     LoopRange,
     PlaybackState,
@@ -53,7 +55,28 @@ from spotify_api import (  # noqa: E402
 PINNED_FILE = os.path.join(CONFIG_DIR, "pinned.json")
 PINNED_TRACKS_FILE = os.path.join(CONFIG_DIR, "pinned_tracks.json")
 RECENT_PLS_FILE = os.path.join(CONFIG_DIR, "recent_playlists.json")
+PREFS_FILE = os.path.join(CONFIG_DIR, "prefs.json")
 LIKED_CACHE_FILE = os.path.join(os.path.dirname(CACHE_DIR), "liked_songs.json")
+
+
+def load_prefs() -> dict[str, object]:
+    if not os.path.isfile(PREFS_FILE):
+        return {}
+    try:
+        with open(PREFS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_prefs(prefs: dict[str, object]) -> None:
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(PREFS_FILE, "w", encoding="utf-8") as f:
+            json.dump(prefs, f, indent=2)
+    except OSError:
+        pass
 
 
 def load_liked_cache() -> tuple[tuple[Track, ...], int]:
@@ -232,26 +255,31 @@ def _hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
 
 def build_css(t: Theme) -> str:
     return f"""
-    window, .root-bg {{
+    window {{
         background-color: {t.main};
         color: {t.text};
         font-size: 13px;
     }}
+    .root-bg {{
+        background-color: transparent;
+        color: {t.text};
+        font-size: 13px;
+    }}
     .panel {{
-        background-color: {t.sidebar};
+        background-color: rgba(2, 4, 10, 0.56);
         border: 1px solid {t.misc};
         border-radius: 12px;
         padding: 14px;
     }}
     .player-bar {{
-        background-color: {t.player};
+        background-color: rgba(2, 4, 10, 0.68);
         border-top: 1px solid {t.misc};
         padding: 8px 12px;
     }}
     .card-btn {{
         background-image: none;
         box-shadow: none;
-        background-color: {t.card};
+        background-color: rgba(12, 26, 36, 0.64);
         color: {t.text};
         border: 1px solid {t.misc};
         border-radius: 8px;
@@ -445,8 +473,8 @@ class LightSpotifyApp(Gtk.Window):
     def __init__(self, theme: Theme) -> None:
         super().__init__(title="Light Spotify — Aurora")
         self.theme = theme
-        self.set_default_size(1240, 760)
-        self.set_border_width(8)
+        self.set_default_size(1320, 840)
+        self.set_border_width(0)
         self.get_style_context().add_class("root-bg")
 
         self.soloist = SoloistProcess()
@@ -477,6 +505,7 @@ class LightSpotifyApp(Gtk.Window):
         self._last_queue_track_uri = ""
         self._last_playing_ctx = ("", "")
         self._local_liked_playing = False
+        self._prefs = load_prefs()
 
         self._last_loop_seek_ts = 0.0
         self._ignore_seek = False
@@ -521,8 +550,16 @@ class LightSpotifyApp(Gtk.Window):
         )
 
     def _build_ui(self) -> None:
+        overlay = Gtk.Overlay()
+        self.add(overlay)
+
+        self.backdrop = AuroraWaveBackdrop(self.theme)
+        self.backdrop.enabled = bool(self._prefs.get("aurora_enabled", True))
+        overlay.add(self.backdrop)
+
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.add(root)
+        root.set_border_width(8)
+        overlay.add_overlay(root)
 
         # --- Top Bar ---
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -574,6 +611,13 @@ class LightSpotifyApp(Gtk.Window):
         setup_btn.set_always_show_image(True)
         setup_btn.connect("clicked", lambda *_: self._open_setup_dialog(initial=False))
         top.pack_end(setup_btn, False, False, 0)
+
+        self.aurora_btn = Gtk.Button(label="Aurora")
+        if self.backdrop.enabled:
+            self.aurora_btn.get_style_context().add_class("pill-active")
+        self.aurora_btn.set_tooltip_text("Toggle animated Aurora dark-glass backdrop")
+        self.aurora_btn.connect("clicked", self._on_toggle_aurora)
+        top.pack_end(self.aurora_btn, False, False, 0)
 
         headless_btn = Gtk.Button(label="Headless")
         headless_btn.set_tooltip_text(
@@ -648,7 +692,7 @@ class LightSpotifyApp(Gtk.Window):
         right.pack_start(np_hdr, False, False, 0)
 
         self.now_art = Gtk.Image()
-        self.now_art.set_size_request(272, 272)
+        self.now_art.set_size_request(256, 256)
         right.pack_start(self.now_art, False, False, 0)
 
         self.now_title = Gtk.Label(label=f"Ready ({DEVICE_NAME})")
@@ -944,6 +988,16 @@ class LightSpotifyApp(Gtk.Window):
         self.play_col_btn.connect("clicked", self._on_play_current_collection)
         actions.pack_start(self.play_col_btn, False, False, 0)
 
+        shuffle_col_btn = Gtk.Button()
+        shuffle_col_btn.set_image(
+            Gtk.Image.new_from_icon_name("media-playlist-shuffle-symbolic", Gtk.IconSize.BUTTON)
+        )
+        shuffle_col_btn.set_label(" Shuffle")
+        shuffle_col_btn.set_always_show_image(True)
+        shuffle_col_btn.set_tooltip_text("Shuffle play this collection")
+        shuffle_col_btn.connect("clicked", self._on_shuffle_play_current_collection)
+        actions.pack_start(shuffle_col_btn, False, False, 0)
+
         self.col_filter_entry = Gtk.Entry()
         self.col_filter_entry.set_placeholder_text("Filter tracks in view...")
         self.col_filter_entry.connect("changed", lambda *_: self._render_collection_tracks())
@@ -1063,7 +1117,10 @@ class LightSpotifyApp(Gtk.Window):
         if pl.kind == "liked":
             return (
                 self.playback.context_name.lower() == "liked songs"
-                or (self._local_liked_playing and not ctx_uri)
+                or (
+                    self._local_liked_playing
+                    and (not ctx_uri or ctx_uri.startswith("spotify:track:"))
+                )
             )
         return False
 
@@ -1427,6 +1484,17 @@ class LightSpotifyApp(Gtk.Window):
         self.home_status.set_text(f"Action failed (re-authorize in Setup if needed): {msg}")
         return False
 
+    def _on_toggle_aurora(self, *_) -> None:
+        self.backdrop.enabled = not self.backdrop.enabled
+        ctx = self.aurora_btn.get_style_context()
+        if self.backdrop.enabled:
+            ctx.add_class("pill-active")
+        else:
+            ctx.remove_class("pill-active")
+        self._prefs["aurora_enabled"] = self.backdrop.enabled
+        save_prefs(self._prefs)
+        self.backdrop.queue_draw()
+
     def _on_switch_headless(self, *_) -> None:
         self._detach_headless = True
         self._on_close()
@@ -1735,6 +1803,40 @@ class LightSpotifyApp(Gtk.Window):
 
             threading.Thread(target=resolve_and_play, daemon=True).start()
 
+    def _on_shuffle_play_current_collection(self, *_) -> None:
+        if not self.current_collection:
+            return
+        self._mark_collection_played(self.current_collection)
+        col = self.current_collection
+        tracks_snapshot = self.current_collection_tracks
+
+        def worker() -> None:
+            self.soloist.ctl(["activate"])
+            self.soloist.ctl(["shuffle", "on"])
+            if col.kind == "liked":
+                self._local_liked_playing = True
+                pool = [ct.uri for ct in tracks_snapshot if ct.uri]
+                random.shuffle(pool)
+                uris = pool[:80]
+                if uris and self.web.is_authenticated():
+                    res = self.web.play_context(uris=uris)
+                    if not res.is_ok():
+                        self.soloist.ctl(["play", uris[0]])
+                elif uris:
+                    self.soloist.ctl(["play", uris[0]])
+                GLib.idle_add(self._update_col_play_button)
+                GLib.idle_add(self._render_library)
+                return
+            self._local_liked_playing = False
+            if col.kind in ("playlist", "album") and self.web.is_authenticated():
+                res = self.web.play_context(context_uri=col.uri)
+                if not res.is_ok():
+                    self.soloist.ctl(["play", col.uri])
+            else:
+                self.soloist.ctl(["play", col.uri])
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_play_current_collection(self, *_) -> None:
         if self._is_collection_active(self.current_collection):
             self._on_play_pause()
@@ -1766,9 +1868,39 @@ class LightSpotifyApp(Gtk.Window):
             threading.Thread(target=play_and_capture, daemon=True).start()
             return
         if self.current_collection and self.current_collection.uri != "spotify:collection:tracks":
-            self._ctl_async(["play", self.current_collection.uri])
+            self._local_liked_playing = False
+            col = self.current_collection
+            if col.kind in ("playlist", "album") and self.web.is_authenticated():
+                def play_col() -> None:
+                    self.soloist.ctl(["activate"])
+                    res = self.web.play_context(context_uri=col.uri)
+                    if not res.is_ok():
+                        self.soloist.ctl(["play", col.uri])
+
+                threading.Thread(target=play_col, daemon=True).start()
+            else:
+                self._ctl_async(["play", col.uri])
         elif self.current_collection_tracks:
-            self._ctl_async(["play", self.current_collection_tracks[0].uri])
+            self._local_liked_playing = True
+            tracks_snapshot = self.current_collection_tracks
+            if self.web.is_authenticated():
+                def play_liked() -> None:
+                    self.soloist.ctl(["activate"])
+                    if self.playback.shuffle:
+                        pool = [ct.uri for ct in tracks_snapshot if ct.uri]
+                        random.shuffle(pool)
+                        uris = pool[:80]
+                    else:
+                        uris = [ct.uri for ct in tracks_snapshot[:80] if ct.uri]
+                    res = self.web.play_context(uris=uris)
+                    if not res.is_ok() and uris:
+                        self.soloist.ctl(["play", uris[0]])
+
+                threading.Thread(target=play_liked, daemon=True).start()
+            else:
+                self._ctl_async(["play", tracks_snapshot[0].uri])
+            self._update_col_play_button()
+            self._render_library()
 
     def _on_pinned_captured(self, uri: str, tracks: tuple[Track, ...]) -> bool:
         if self.current_collection and self.current_collection.uri == uri:
@@ -1876,12 +2008,35 @@ class LightSpotifyApp(Gtk.Window):
         self._ctl_async(["pause" if self.playback.is_playing else "play"])
 
     def _on_toggle_shuffle(self, *_) -> None:
-        self._ctl_async(["shuffle", "off" if self.playback.shuffle else "on"])
+        target = not self.playback.shuffle
+        self.playback = replace(self.playback, shuffle=target)
+        self._apply_playback_ui(self.playback)
+
+        def worker() -> None:
+            self.soloist.ctl(["shuffle", "on" if target else "off"])
+            time.sleep(0.35)
+            now_res = self.soloist.fetch_now()
+            if now_res.is_ok():
+                GLib.idle_add(self._apply_playback_ui, now_res.value)  # type: ignore[arg-type]
+            self._refresh_queue_once()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_cycle_repeat(self, *_) -> None:
         order = {"off": "context", "context": "track", "track": "off"}
         nxt = order.get(self.playback.repeat, "off")
-        self._ctl_async(["repeat", nxt])
+        self.playback = replace(self.playback, repeat=nxt)
+        self._apply_playback_ui(self.playback)
+
+        def worker() -> None:
+            self.soloist.ctl(["repeat", nxt])
+            time.sleep(0.35)
+            now_res = self.soloist.fetch_now()
+            if now_res.is_ok():
+                GLib.idle_add(self._apply_playback_ui, now_res.value)  # type: ignore[arg-type]
+            self._refresh_queue_once()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_seek_changed(self, scale: Gtk.Scale) -> None:
         if self._ignore_seek:
@@ -1966,15 +2121,7 @@ class LightSpotifyApp(Gtk.Window):
             dur = self.playback.track.duration_ms
             if dur > 0:
                 pos = min(pos, dur)
-            self.playback = PlaybackState(
-                is_playing=self.playback.is_playing,
-                track=self.playback.track,
-                position_ms=pos,
-                volume=self.playback.volume,
-                shuffle=self.playback.shuffle,
-                repeat=self.playback.repeat,
-                connected=self.playback.connected,
-            )
+            self.playback = replace(self.playback, position_ms=pos)
             target = should_loop_seek(self.playback, self.loop)
             if target is not None and (time.monotonic() - self._last_loop_seek_ts) > 0.6:
                 self._last_loop_seek_ts = time.monotonic()
@@ -2061,13 +2208,13 @@ class LightSpotifyApp(Gtk.Window):
                 threading.Thread(target=self._refresh_queue_once, daemon=True).start()
             if pb.track.image_url and pb.track.image_url != self._current_art_url:
                 self._current_art_url = pb.track.image_url
-                self._load_image_into(pb.track.image_url, self.now_art, 272)
+                self._load_image_into(pb.track.image_url, self.now_art, 256)
                 self._load_image_into(pb.track.image_url, self.mini_art, 44)
         self._ignore_vol = True
         self.vol_scale.set_value(pb.volume)
         self._ignore_vol = False
 
-        if pb.context_uri:
+        if pb.context_uri and not pb.context_uri.startswith("spotify:track:"):
             self._local_liked_playing = False
         self._update_col_play_button()
         ctx_key = (pb.context_uri, pb.context_name, pb.is_playing, self._local_liked_playing)
@@ -2205,6 +2352,7 @@ class LightSpotifyApp(Gtk.Window):
     def _on_close(self, *_) -> bool:
         self.running = False
         self._stop_event.set()
+        self.backdrop.stop()
         self.home_hero.stop()
         self.col_hero.stop()
         self.search_hero.stop()
