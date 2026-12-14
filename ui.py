@@ -49,6 +49,19 @@ from spotify_api import (  # noqa: E402
 PINNED_FILE = os.path.join(CONFIG_DIR, "pinned.json")
 PINNED_TRACKS_FILE = os.path.join(CONFIG_DIR, "pinned_tracks.json")
 RECENT_PLS_FILE = os.path.join(CONFIG_DIR, "recent_playlists.json")
+ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+LIKED_ART_PATH = os.path.join(ASSETS_DIR, "liked.png")
+DISCOVER_ART_PATH = os.path.join(ASSETS_DIR, "discover_weekly.png")
+
+
+def _collection_art(pl: Playlist) -> str:
+    if pl.image_url:
+        return pl.image_url
+    if pl.kind == "liked" and os.path.isfile(LIKED_ART_PATH):
+        return LIKED_ART_PATH
+    if pl.kind == "pinned" and "discover" in pl.name.lower() and os.path.isfile(DISCOVER_ART_PATH):
+        return DISCOVER_ART_PATH
+    return ""
 
 
 def current_iso_week() -> str:
@@ -928,8 +941,9 @@ class LightSpotifyApp(Gtk.Window):
             img = Gtk.Image()
             img.set_size_request(36, 36)
             hbox.pack_start(img, False, False, 0)
-            if pl.image_url:
-                self._load_image_into(pl.image_url, img, 36)
+            art_src = _collection_art(pl)
+            if art_src:
+                self._load_image_into(art_src, img, 36)
 
             vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             hbox.pack_start(vbox, True, True, 0)
@@ -961,8 +975,9 @@ class LightSpotifyApp(Gtk.Window):
             img = Gtk.Image()
             img.set_size_request(36, 36)
             hbox.pack_start(img, False, False, 0)
-            if pl.image_url:
-                self._load_image_into(pl.image_url, img, 36)
+            art_src = _collection_art(pl)
+            if art_src:
+                self._load_image_into(art_src, img, 36)
             lbl = Gtk.Label(label=pl.name)
             lbl.set_xalign(0)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
@@ -1192,8 +1207,9 @@ class LightSpotifyApp(Gtk.Window):
         self.col_hero.set_text(pl.name)
         self.col_sub.set_text(f"{pl.kind.title()} • {pl.owner}")
         self.col_filter_entry.set_text("")
-        if pl.image_url:
-            self._load_image_into(pl.image_url, self.col_art, 110)
+        art_src = _collection_art(pl)
+        if art_src:
+            self._load_image_into(art_src, self.col_art, 110)
         else:
             self.col_art.clear()
         self.center_stack.set_visible_child_name("collection")
@@ -1706,6 +1722,14 @@ class LightSpotifyApp(Gtk.Window):
         return False
 
     def _load_image_into(self, url: str, widget: Gtk.Image, size: int) -> None:
+        if os.path.isfile(url):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(url, size, size, True)
+                widget.set_from_pixbuf(pb)
+            except Exception:
+                pass
+            return
+
         def worker() -> None:
             res = fetch_cached_image(url)
             if not res.is_ok():
