@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import random
+import threading
+import time
 
 import cairo
 import gi
@@ -78,6 +80,10 @@ class _GlowWisp:
         cr.restore()
 
 
+WAVE_W = 480
+WAVE_H = 270
+
+
 class AuroraWaveBackdrop(Gtk.DrawingArea):
     """Pure soft-glow Aurora backdrop behind dark frosted glass."""
 
@@ -97,10 +103,16 @@ class AuroraWaveBackdrop(Gtk.DrawingArea):
             _GlowWisp(c_violet, 0.22, 0.38, 0.75, 1.5, 0.50, 0.55),
             _GlowWisp(c_mint, 0.18, 0.38, 1.4, 0.75, 0.80, 0.28),
         ]
+        self._front_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, WAVE_W, WAVE_H)
+        self._back_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, WAVE_W, WAVE_H)
+        self._surf_lock = threading.Lock()
         self._dither_pat = self._make_dither_pattern()
         self.enabled = True
+        self.paused_until = 0.0
+        self._stop_event = threading.Event()
+        self._render_into(self._front_surf)
         self.connect("draw", self._on_draw)
-        self._timer_id = GLib.timeout_add(60, self._tick)
+        threading.Thread(target=self._render_worker, daemon=True).start()
 
     @staticmethod
     def _make_dither_pattern() -> cairo.SurfacePattern:
@@ -121,34 +133,52 @@ class AuroraWaveBackdrop(Gtk.DrawingArea):
         return pat
 
     def stop(self) -> None:
-        if self._timer_id:
-            GLib.source_remove(self._timer_id)
-            self._timer_id = 0
+        self._stop_event.set()
 
-    def _tick(self) -> bool:
-        if not self.enabled:
-            return True
-        top = self.get_toplevel()
-        active = isinstance(top, Gtk.Window) and top.is_active()
-        if self.get_mapped() and active:
-            for wisp in self._wisps:
-                wisp.step()
-            self.queue_draw()
-        return True
+    def pause_briefly(self, seconds: float = 0.3) -> None:
+        self.paused_until = max(self.paused_until, time.monotonic() + seconds)
+
+    def _render_into(self, surf: cairo.ImageSurface) -> None:
+        cr = cairo.Context(surf)
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgb(*self._bg)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_ADD)
+        for wisp in self._wisps:
+            wisp.draw(cr, WAVE_W, WAVE_H)
+
+    def _render_worker(self) -> None:
+        while not self._stop_event.is_set():
+            if self.enabled and time.monotonic() >= self.paused_until:
+                top = self.get_toplevel()
+                active = isinstance(top, Gtk.Window) and top.is_active()
+                if self.get_mapped() and active:
+                    for wisp in self._wisps:
+                        wisp.step()
+                    self._render_into(self._back_surf)
+                    with self._surf_lock:
+                        self._front_surf, self._back_surf = self._back_surf, self._front_surf
+                    GLib.idle_add(self.queue_draw)
+            self._stop_event.wait(0.11)
 
     def _on_draw(self, _widget: Gtk.Widget, cr: cairo.Context) -> bool:
         alloc = self.get_allocation()
         w, h = alloc.width, alloc.height
         if w <= 0 or h <= 0:
             return False
-        cr.set_source_rgb(*self._bg)
-        cr.paint()
         if not self.enabled:
+            cr.set_source_rgb(*self._bg)
+            cr.paint()
             return False
         cr.save()
+        cr.scale(w / WAVE_W, h / WAVE_H)
+        with self._surf_lock:
+            cr.set_source_surface(self._front_surf, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+            cr.paint()
+        cr.restore()
+        cr.save()
         cr.set_operator(cairo.OPERATOR_ADD)
-        for wisp in self._wisps:
-            wisp.draw(cr, w, h)
         cr.set_source(self._dither_pat)
         cr.paint()
         cr.restore()

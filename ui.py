@@ -1005,6 +1005,7 @@ class LightSpotifyApp(Gtk.Window):
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.get_vadjustment().connect("value-changed", lambda *_: self.backdrop.pause_briefly(0.25))
         box.pack_start(scroll, True, True, 0)
         self.col_track_list = Gtk.ListBox()
         self.col_track_list.set_activate_on_single_click(False)
@@ -1117,10 +1118,7 @@ class LightSpotifyApp(Gtk.Window):
         if pl.kind == "liked":
             return (
                 self.playback.context_name.lower() == "liked songs"
-                or (
-                    self._local_liked_playing
-                    and (not ctx_uri or ctx_uri.startswith("spotify:track:"))
-                )
+                or self._local_liked_playing
             )
         return False
 
@@ -2214,8 +2212,13 @@ class LightSpotifyApp(Gtk.Window):
         self.vol_scale.set_value(pb.volume)
         self._ignore_vol = False
 
-        if pb.context_uri and not pb.context_uri.startswith("spotify:track:"):
-            self._local_liked_playing = False
+        if pb.context_uri:
+            ctx_id = pb.context_uri.split(":")[-1]
+            if any(
+                p.kind != "liked" and p.uri.split(":")[-1] == ctx_id
+                for p in (self.playlists + self.pinned)
+            ):
+                self._local_liked_playing = False
         self._update_col_play_button()
         ctx_key = (pb.context_uri, pb.context_name, pb.is_playing, self._local_liked_playing)
         if ctx_key != self._last_playing_ctx:
