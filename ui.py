@@ -258,12 +258,12 @@ def build_css(t: Theme) -> str:
     window {{
         background-color: {t.main};
         color: {t.text};
-        font-size: 13px;
+        font-size: 14px;
     }}
     .root-bg {{
         background-color: transparent;
         color: {t.text};
-        font-size: 13px;
+        font-size: 14px;
     }}
     .panel {{
         background-color: rgba(2, 4, 10, 0.56);
@@ -283,7 +283,7 @@ def build_css(t: Theme) -> str:
         color: {t.text};
         border: 1px solid {t.misc};
         border-radius: 8px;
-        padding: 8px 10px;
+        padding: 10px 12px;
     }}
     .card-btn:hover {{
         background-image: none;
@@ -361,7 +361,7 @@ def build_css(t: Theme) -> str:
     }}
     .subtext {{
         color: {t.subtext};
-        font-size: 12px;
+        font-size: 12.5px;
     }}
     .playing-title {{
         color: {t.button};
@@ -370,7 +370,11 @@ def build_css(t: Theme) -> str:
     .section-title {{
         color: {t.text};
         font-weight: bold;
-        font-size: 16px;
+        font-size: 17px;
+    }}
+    .home-card-title {{
+        font-weight: bold;
+        font-size: 14px;
     }}
     list, row {{
         background-color: transparent;
@@ -498,6 +502,7 @@ class LightSpotifyApp(Gtk.Window):
         self._active_menu: Gtk.Menu | None = None
         self._col_render_limit = 200
         self._last_recent_refresh = 0.0
+        self._pixbuf_cache: dict[tuple[str, int], GdkPixbuf.Pixbuf] = {}
         self._stop_event = threading.Event()
         self._pos_anchor_ms = 0
         self._pos_ts_ms = 0
@@ -632,7 +637,7 @@ class LightSpotifyApp(Gtk.Window):
 
         # Left Sidebar: Your Library
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        left.set_size_request(295, -1)
+        left.set_size_request(315, -1)
         left.get_style_context().add_class("panel")
         body.pack_start(left, False, False, 0)
 
@@ -931,8 +936,8 @@ class LightSpotifyApp(Gtk.Window):
         self.home_grid.set_max_children_per_line(2)
         self.home_grid.set_min_children_per_line(2)
         self.home_grid.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.home_grid.set_row_spacing(8)
-        self.home_grid.set_column_spacing(8)
+        self.home_grid.set_row_spacing(12)
+        self.home_grid.set_column_spacing(12)
         box.pack_start(self.home_grid, False, False, 0)
 
         self.mfy_hdr = Gtk.Label(label="Made For You (from your Library)")
@@ -1005,7 +1010,8 @@ class LightSpotifyApp(Gtk.Window):
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.get_vadjustment().connect("value-changed", lambda *_: self.backdrop.pause_briefly(0.25))
+        self.col_vadj = scroll.get_vadjustment()
+        self.col_vadj.connect("value-changed", self._on_col_scroll)
         box.pack_start(scroll, True, True, 0)
         self.col_track_list = Gtk.ListBox()
         self.col_track_list.set_activate_on_single_click(False)
@@ -1152,16 +1158,16 @@ class LightSpotifyApp(Gtk.Window):
 
             row = Gtk.ListBoxRow()
             row._playlist = pl  # type: ignore[attr-defined]
-            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            hbox.set_border_width(4)
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            hbox.set_border_width(6)
             row.add(hbox)
 
             img = Gtk.Image()
-            img.set_size_request(42, 42)
+            img.set_size_request(48, 48)
             hbox.pack_start(img, False, False, 0)
             art_src = _collection_art(pl)
             if art_src:
-                self._load_image_into(art_src, img, 42)
+                self._load_image_into(art_src, img, 48)
 
             vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             hbox.pack_start(vbox, True, True, 0)
@@ -1200,18 +1206,20 @@ class LightSpotifyApp(Gtk.Window):
 
         for pl in self.playlists[:8]:
             btn = Gtk.Button()
+            btn.set_size_request(-1, 76)
             btn.get_style_context().add_class("card-btn")
-            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
             btn.add(hbox)
             img = Gtk.Image()
-            img.set_size_request(44, 44)
+            img.set_size_request(64, 64)
             hbox.pack_start(img, False, False, 0)
             art_src = _collection_art(pl)
             if art_src:
-                self._load_image_into(art_src, img, 44)
+                self._load_image_into(art_src, img, 64)
             lbl = Gtk.Label(label=pl.name)
             lbl.set_xalign(0)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.get_style_context().add_class("home-card-title")
             hbox.pack_start(lbl, True, True, 0)
             btn.connect("clicked", lambda _b, p=pl: self._open_collection(p))
             self.home_grid.add(btn)
@@ -1592,19 +1600,52 @@ class LightSpotifyApp(Gtk.Window):
         self._render_collection_tracks()
         return False
 
-    def _render_collection_tracks(self) -> None:
-        for ch in self.col_track_list.get_children():
-            self.col_track_list.remove(ch)
+    def _on_col_scroll(self, adj: Gtk.Adjustment) -> None:
+        self.backdrop.pause_briefly(0.25)
+        if adj.get_upper() <= adj.get_page_size():
+            return
+        if adj.get_value() + adj.get_page_size() >= adj.get_upper() - 320:
+            self._maybe_append_more_tracks()
+
+    def _filtered_collection_matches(self) -> list[tuple[int, Track]]:
         q = self.col_filter_entry.get_text().strip().lower()
-        matches = [
+        return [
             (idx, t)
             for idx, t in enumerate(self.current_collection_tracks, 1)
             if not q or q in t.name.lower() or q in t.artists.lower()
         ]
+
+    def _maybe_append_more_tracks(self) -> None:
+        matches = self._filtered_collection_matches()
+        if self._col_render_limit >= len(matches):
+            return
+        old_limit = self._col_render_limit
+        self._col_render_limit += 200
+        children = self.col_track_list.get_children()
+        if children and getattr(children[-1], "_is_more_row", False):
+            self.col_track_list.remove(children[-1])
+        for idx, t in matches[old_limit : self._col_render_limit]:
+            self.col_track_list.add(self._make_track_row(idx, t))
+        if len(matches) > self._col_render_limit:
+            more_row = Gtk.ListBoxRow()
+            more_row._is_more_row = True  # type: ignore[attr-defined]
+            more_btn = Gtk.Button(
+                label=f"Show 200 more ({len(matches) - self._col_render_limit} remaining)"
+            )
+            more_btn.connect("clicked", self._on_show_more_tracks)
+            more_row.add(more_btn)
+            self.col_track_list.add(more_row)
+        self.col_track_list.show_all()
+
+    def _render_collection_tracks(self) -> None:
+        for ch in self.col_track_list.get_children():
+            self.col_track_list.remove(ch)
+        matches = self._filtered_collection_matches()
         for idx, t in matches[: self._col_render_limit]:
             self.col_track_list.add(self._make_track_row(idx, t))
         if len(matches) > self._col_render_limit:
             more_row = Gtk.ListBoxRow()
+            more_row._is_more_row = True  # type: ignore[attr-defined]
             more_btn = Gtk.Button(
                 label=f"Show 200 more ({len(matches) - self._col_render_limit} remaining)"
             )
@@ -1614,20 +1655,25 @@ class LightSpotifyApp(Gtk.Window):
         self.col_track_list.show_all()
 
     def _on_show_more_tracks(self, *_) -> None:
-        self._col_render_limit += 200
-        self._render_collection_tracks()
+        self._maybe_append_more_tracks()
 
     def _make_track_row(self, idx: int, t: Track) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
         row._track = t  # type: ignore[attr-defined]
-        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        hbox.set_border_width(6)
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        hbox.set_border_width(8)
         row.add(hbox)
 
         num = Gtk.Label(label=str(idx))
         num.set_size_request(28, -1)
         num.get_style_context().add_class("subtext")
         hbox.pack_start(num, False, False, 0)
+
+        art_img = Gtk.Image()
+        art_img.set_size_request(46, 46)
+        hbox.pack_start(art_img, False, False, 0)
+        if t.image_url:
+            self._load_image_into(t.image_url, art_img, 46)
 
         title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         hbox.pack_start(title_box, True, True, 0)
@@ -1975,8 +2021,20 @@ class LightSpotifyApp(Gtk.Window):
             self.search_track_list.remove(ch)
 
         for pl in cols[:6]:
-            btn = Gtk.Button(label=f"{pl.name} ({pl.kind})")
+            btn = Gtk.Button()
             btn.get_style_context().add_class("card-btn")
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            btn.add(hbox)
+            img = Gtk.Image()
+            img.set_size_request(48, 48)
+            hbox.pack_start(img, False, False, 0)
+            art_src = _collection_art(pl)
+            if art_src:
+                self._load_image_into(art_src, img, 48)
+            lbl = Gtk.Label(label=f"{pl.name} ({pl.kind})")
+            lbl.set_xalign(0)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            hbox.pack_start(lbl, True, True, 0)
             btn.connect("clicked", lambda _b, p=pl: self._open_collection(p))
             self.search_col_box.add(btn)
         for idx, t in enumerate(tracks, 1):
@@ -2271,10 +2329,19 @@ class LightSpotifyApp(Gtk.Window):
         return False
 
     def _load_image_into(self, url: str, widget: Gtk.Image, size: int) -> None:
+        cache_key = (url, size)
+        cached_pb = self._pixbuf_cache.get(cache_key)
+        if cached_pb is not None:
+            widget.set_from_pixbuf(cached_pb)
+            return
         if os.path.isfile(url):
             try:
                 pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(url, size, size, True)
-                widget.set_from_pixbuf(pb)
+                if pb:
+                    if len(self._pixbuf_cache) > 250:
+                        self._pixbuf_cache.clear()
+                    self._pixbuf_cache[cache_key] = pb
+                    widget.set_from_pixbuf(pb)
             except Exception:
                 pass
             return
@@ -2285,7 +2352,14 @@ class LightSpotifyApp(Gtk.Window):
                 return
             pb = _pixbuf_from_bytes(res.value, size)  # type: ignore[arg-type]
             if pb:
-                GLib.idle_add(widget.set_from_pixbuf, pb)
+                def apply_pb() -> bool:
+                    if len(self._pixbuf_cache) > 250:
+                        self._pixbuf_cache.clear()
+                    self._pixbuf_cache[cache_key] = pb
+                    widget.set_from_pixbuf(pb)
+                    return False
+
+                GLib.idle_add(apply_pb)
 
         threading.Thread(target=worker, daemon=True).start()
 
