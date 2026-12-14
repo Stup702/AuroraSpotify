@@ -335,12 +335,13 @@ class SpotifyWebClient:
 
     def get_liked_songs_page(
         self, next_url: str | None = None, limit: int = 50
-    ) -> Result[tuple[tuple[Track, ...], str | None]]:
+    ) -> Result[tuple[tuple[Track, ...], str | None, int]]:
         res = self._get_json(next_url or f"/me/tracks?limit={limit}&offset=0")
         if not res.is_ok():
             return res  # type: ignore[return-value]
         data = res.value  # type: ignore[union-attr]
-        return Ok((_parse_track_items(data.get("items") or []), data.get("next")))
+        total = int(data.get("total") or 0)
+        return Ok((_parse_track_items(data.get("items") or []), data.get("next"), total))
 
     def get_playlist_tracks(
         self, playlist_uri: str, limit: int = 100

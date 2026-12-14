@@ -38,6 +38,7 @@ from soloist_client import (  # noqa: E402
     save_soloist_api_key,
 )
 from spotify_api import (  # noqa: E402
+    CACHE_DIR,
     CONFIG_DIR,
     SpotifyWebClient,
     fetch_cached_image,
@@ -49,6 +50,57 @@ from spotify_api import (  # noqa: E402
 PINNED_FILE = os.path.join(CONFIG_DIR, "pinned.json")
 PINNED_TRACKS_FILE = os.path.join(CONFIG_DIR, "pinned_tracks.json")
 RECENT_PLS_FILE = os.path.join(CONFIG_DIR, "recent_playlists.json")
+LIKED_CACHE_FILE = os.path.join(os.path.dirname(CACHE_DIR), "liked_songs.json")
+
+
+def load_liked_cache() -> tuple[tuple[Track, ...], int]:
+    if not os.path.isfile(LIKED_CACHE_FILE):
+        return ((), 0)
+    try:
+        with open(LIKED_CACHE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return ((), 0)
+        tracks = tuple(
+            Track(
+                uri=str(t.get("uri") or ""),
+                name=str(t.get("name") or ""),
+                artists=str(t.get("artists") or ""),
+                album=str(t.get("album") or ""),
+                duration_ms=int(t.get("duration_ms") or 0),
+                image_url=str(t.get("image_url") or ""),
+            )
+            for t in (raw.get("tracks") or [])
+            if isinstance(t, dict) and t.get("uri")
+        )
+        return (tracks, int(raw.get("total") or len(tracks)))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return ((), 0)
+
+
+def save_liked_cache(tracks: tuple[Track, ...], total: int) -> None:
+    try:
+        os.makedirs(os.path.dirname(LIKED_CACHE_FILE), exist_ok=True)
+        with open(LIKED_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "total": total,
+                    "tracks": [
+                        {
+                            "uri": t.uri,
+                            "name": t.name,
+                            "artists": t.artists,
+                            "album": t.album,
+                            "duration_ms": t.duration_ms,
+                            "image_url": t.image_url,
+                        }
+                        for t in tracks
+                    ],
+                },
+                f,
+            )
+    except OSError:
+        pass
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 LIKED_ART_PATH = os.path.join(ASSETS_DIR, "liked.png")
 DISCOVER_ART_PATH = os.path.join(ASSETS_DIR, "discover_weekly.png")
@@ -1288,23 +1340,49 @@ class LightSpotifyApp(Gtk.Window):
             self._render_collection_tracks()
             return
 
+        if pl.kind == "liked":
+            cached_liked, _ = load_liked_cache()
+            if cached_liked:
+                self.col_sub.set_text(f"Liked • You • {len(cached_liked)} songs (cached)")
+                self.current_collection_tracks = cached_liked
+                self._render_collection_tracks()
+
         def worker() -> None:
             if pl.kind == "liked":
+                cached_tracks, cached_total = load_liked_cache()
+                cached_uris = {t.uri for t in cached_tracks}
                 all_liked: list[Track] = []
                 next_url: str | None = None
+                total = cached_total
                 while len(all_liked) < 2000:
                     if self.current_collection is not pl:
                         return
                     res = self.web.get_liked_songs_page(next_url=next_url, limit=50)
                     if not res.is_ok():
                         break
-                    page_tracks, next_url = res.value  # type: ignore[misc]
+                    page_tracks, next_url, total = res.value  # type: ignore[misc]
                     if not page_tracks:
                         break
+                    # Fast incremental sync when cache exists and total hasn't shrunk
+                    if (
+                        not all_liked
+                        and cached_tracks
+                        and total >= cached_total
+                        and any(t.uri in cached_uris for t in page_tracks)
+                    ):
+                        new_head = [t for t in page_tracks if t.uri not in cached_uris]
+                        merged = tuple(new_head) + cached_tracks
+                        if len(merged) == total or len(new_head) < len(page_tracks):
+                            save_liked_cache(merged, total)
+                            GLib.idle_add(self._on_collection_tracks_for, pl, merged)
+                            return
                     all_liked.extend(page_tracks)
                     GLib.idle_add(self._on_collection_tracks_for, pl, tuple(all_liked))
                     if not next_url:
                         break
+                if all_liked:
+                    final = tuple(all_liked)
+                    save_liked_cache(final, total or len(final))
                 return
             elif pl.kind == "album":
                 res = self.web.get_album_tracks(pl.uri)
