@@ -126,16 +126,13 @@ class MprisService:
         if sig == self._last_sig:
             return
         self._last_sig = sig
-        changed = GLib.Variant(
-            "a{sv}",
-            {
-                "PlaybackStatus": GLib.Variant("s", self._playback_status()),
-                "LoopStatus": GLib.Variant("s", _loop_to_mpris(pb.repeat)),
-                "Shuffle": GLib.Variant("b", pb.shuffle),
-                "Volume": GLib.Variant("d", pb.volume / 100.0),
-                "Metadata": self._metadata_variant(),
-            },
-        )
+        changed_props = {
+            "PlaybackStatus": GLib.Variant("s", self._playback_status()),
+            "LoopStatus": GLib.Variant("s", _loop_to_mpris(pb.repeat)),
+            "Shuffle": GLib.Variant("b", pb.shuffle),
+            "Volume": GLib.Variant("d", pb.volume / 100.0),
+            "Metadata": self._metadata_variant(),
+        }
         self._conn.emit_signal(
             None,
             OBJ_PATH,
@@ -143,7 +140,7 @@ class MprisService:
             "PropertiesChanged",
             GLib.Variant(
                 "(sa{sv}as)",
-                ("org.mpris.MediaPlayer2.Player", changed.unpack(), []),
+                ("org.mpris.MediaPlayer2.Player", changed_props, []),
             ),
         )
 
