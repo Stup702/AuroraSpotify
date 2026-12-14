@@ -1290,17 +1290,36 @@ class LightSpotifyApp(Gtk.Window):
 
         def worker() -> None:
             if pl.kind == "liked":
-                res = self.web.get_liked_songs(limit=50)
+                all_liked: list[Track] = []
+                next_url: str | None = None
+                while len(all_liked) < 2000:
+                    if self.current_collection is not pl:
+                        return
+                    res = self.web.get_liked_songs_page(next_url=next_url, limit=50)
+                    if not res.is_ok():
+                        break
+                    page_tracks, next_url = res.value  # type: ignore[misc]
+                    if not page_tracks:
+                        break
+                    all_liked.extend(page_tracks)
+                    GLib.idle_add(self._on_collection_tracks_for, pl, tuple(all_liked))
+                    if not next_url:
+                        break
+                return
             elif pl.kind == "album":
                 res = self.web.get_album_tracks(pl.uri)
             else:
                 res = self.web.get_playlist_tracks(pl.uri, limit=100)
-            GLib.idle_add(self._on_collection_tracks, res.unwrap_or(()))
+            GLib.idle_add(self._on_collection_tracks_for, pl, res.unwrap_or(()))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_collection_tracks(self, tracks: tuple[Track, ...]) -> bool:
+    def _on_collection_tracks_for(self, pl: Playlist, tracks: tuple[Track, ...]) -> bool:
+        if self.current_collection is not pl:
+            return False
         self.current_collection_tracks = tracks
+        if pl.kind == "liked":
+            self.col_sub.set_text(f"Liked • You • {len(tracks)} songs")
         self._render_collection_tracks()
         return False
 

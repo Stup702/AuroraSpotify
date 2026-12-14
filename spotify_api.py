@@ -333,14 +333,31 @@ class SpotifyWebClient:
             return res  # type: ignore[return-value]
         return Ok(_parse_track_items(res.value.get("items") or []))  # type: ignore[union-attr]
 
-    def get_playlist_tracks(self, playlist_uri: str, limit: int = 100) -> Result[tuple[Track, ...]]:
-        pid = playlist_uri.split(":")[-1]
-        res = self._get_json(f"/playlists/{pid}/items?limit={limit}")
-        if not res.is_ok():
-            res = self._get_json(f"/playlists/{pid}/tracks?limit={limit}")
+    def get_liked_songs_page(
+        self, next_url: str | None = None, limit: int = 50
+    ) -> Result[tuple[tuple[Track, ...], str | None]]:
+        res = self._get_json(next_url or f"/me/tracks?limit={limit}&offset=0")
         if not res.is_ok():
             return res  # type: ignore[return-value]
-        return Ok(_parse_track_items(res.value.get("items") or []))  # type: ignore[union-attr]
+        data = res.value  # type: ignore[union-attr]
+        return Ok((_parse_track_items(data.get("items") or []), data.get("next")))
+
+    def get_playlist_tracks(
+        self, playlist_uri: str, limit: int = 100
+    ) -> Result[tuple[Track, ...]]:
+        pid = playlist_uri.split(":")[-1]
+        tracks: list[Track] = []
+        next_url: str | None = f"/playlists/{pid}/items?limit={limit}"
+        while next_url and len(tracks) < 1000:
+            res = self._get_json(next_url)
+            if not res.is_ok() and not tracks:
+                res = self._get_json(f"/playlists/{pid}/tracks?limit={limit}")
+            if not res.is_ok():
+                return Ok(tuple(tracks)) if tracks else res  # type: ignore[return-value]
+            data = res.value  # type: ignore[union-attr]
+            tracks.extend(_parse_track_items(data.get("items") or []))
+            next_url = data.get("next")
+        return Ok(tuple(tracks))
 
     def get_album_tracks(self, album_uri: str) -> Result[tuple[Track, ...]]:
         aid = album_uri.split(":")[-1]
