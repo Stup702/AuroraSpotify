@@ -971,17 +971,6 @@ class LightSpotifyApp(Gtk.Window):
             return
         self._checked_liked_uri = uri
 
-        if pl.kind == "pinned":
-            cached = load_pinned_tracks(pl.uri)
-            self.col_sub.set_text(
-                f"Pinned • {len(cached)} tracks cached ({current_iso_week()})"
-                if cached
-                else "Pinned • Click ▶ Play to load & cache this week's tracks"
-            )
-            self.current_collection_tracks = cached
-            self._render_collection_tracks()
-            return
-
         def worker() -> None:
             res = self.web.is_track_liked(uri)
             if res.is_ok():
@@ -1305,17 +1294,6 @@ class LightSpotifyApp(Gtk.Window):
         self.search_hero.set_text(f"Search: {raw}")
         self.center_stack.set_visible_child_name("search")
 
-        if pl.kind == "pinned":
-            cached = load_pinned_tracks(pl.uri)
-            self.col_sub.set_text(
-                f"Pinned • {len(cached)} tracks cached ({current_iso_week()})"
-                if cached
-                else "Pinned • Click ▶ Play to load & cache this week's tracks"
-            )
-            self.current_collection_tracks = cached
-            self._render_collection_tracks()
-            return
-
         def worker() -> None:
             res = self.web.search(raw)
             tracks, cols = res.unwrap_or(((), ()))
@@ -1529,17 +1507,6 @@ class LightSpotifyApp(Gtk.Window):
         return False
 
     def _load_image_into(self, url: str, widget: Gtk.Image, size: int) -> None:
-        if pl.kind == "pinned":
-            cached = load_pinned_tracks(pl.uri)
-            self.col_sub.set_text(
-                f"Pinned • {len(cached)} tracks cached ({current_iso_week()})"
-                if cached
-                else "Pinned • Click ▶ Play to load & cache this week's tracks"
-            )
-            self.current_collection_tracks = cached
-            self._render_collection_tracks()
-            return
-
         def worker() -> None:
             res = fetch_cached_image(url)
             if not res.is_ok():
