@@ -248,6 +248,8 @@ def build_css(t: Theme) -> str:
         padding: 8px 12px;
     }}
     .card-btn {{
+        background-image: none;
+        box-shadow: none;
         background-color: {t.card};
         color: {t.text};
         border: 1px solid {t.misc};
@@ -255,22 +257,29 @@ def build_css(t: Theme) -> str:
         padding: 8px 10px;
     }}
     .card-btn:hover {{
+        background-image: none;
         background-color: {t.tab_active};
         border-color: {t.button};
     }}
     .pill-btn {{
+        background-image: none;
+        box-shadow: none;
         background-color: {t.card};
         color: {t.subtext};
         border: 1px solid {t.misc};
         border-radius: 14px;
         padding: 4px 12px;
     }}
-    .pill-active {{
+    button.pill-active {{
+        background-image: none;
+        box-shadow: none;
         background-color: {t.tab_active};
         color: {t.button};
         border: 1px solid {t.button};
     }}
-    .accent-btn {{
+    button.accent-btn {{
+        background-image: none;
+        box-shadow: none;
         background-color: {t.button};
         color: {t.main};
         font-weight: bold;
@@ -278,16 +287,22 @@ def build_css(t: Theme) -> str:
         padding: 6px 14px;
         border: none;
     }}
-    .accent-btn:hover {{
+    button.accent-btn:hover {{
+        background-image: none;
         background-color: {t.selected_row};
     }}
-    .loop-active {{
+    button.loop-active {{
+        background-image: none;
+        box-shadow: none;
         background-color: {t.button_active};
         color: {t.text};
         font-weight: bold;
         border-radius: 6px;
+        border: 1px solid {t.button_active};
     }}
     entry {{
+        background-image: none;
+        box-shadow: none;
         background-color: {t.card};
         color: {t.text};
         border: 1px solid {t.misc};
@@ -298,12 +313,15 @@ def build_css(t: Theme) -> str:
         border-color: {t.button};
     }}
     button {{
+        background-image: none;
+        box-shadow: none;
         background-color: {t.card};
         color: {t.text};
         border: 1px solid {t.misc};
         border-radius: 6px;
     }}
     button:hover {{
+        background-image: none;
         background-color: {t.tab_active};
     }}
     .subtext {{
