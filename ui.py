@@ -361,6 +361,7 @@ class LightSpotifyApp(Gtk.Window):
         self._last_queue_key: tuple[tuple[str, str], ...] = ()
         self._current_track_liked = False
         self._checked_liked_uri = ""
+        self._suppress_ui_updates = False
 
         self._last_loop_seek_ts = 0.0
         self._ignore_seek = False
@@ -1249,22 +1250,32 @@ class LightSpotifyApp(Gtk.Window):
                                 break
 
                     def play_pinned_at_index() -> None:
-                        self.soloist.ctl(["shuffle", "off"])
-                        if curr_idx >= 0:
-                            diff = idx - curr_idx
-                            cmd = "next" if diff > 0 else "prev"
-                            for _ in range(abs(diff)):
-                                self.soloist.ctl([cmd])
-                                time.sleep(0.12)
-                            if diff == 0 and not self.playback.is_playing:
-                                self.soloist.ctl(["play"])
-                        else:
-                            self.soloist.ctl(["play", pl_uri])
-                            if idx > 0:
-                                time.sleep(1.4)
-                                for _ in range(idx):
-                                    self.soloist.ctl(["next"])
+                        saved_vol = self.playback.volume
+                        self._suppress_ui_updates = True
+                        try:
+                            if saved_vol > 0:
+                                self.soloist.ctl(["volume", "0"])
+                            self.soloist.ctl(["shuffle", "off"])
+                            if curr_idx >= 0:
+                                diff = idx - curr_idx
+                                cmd = "next" if diff > 0 else "prev"
+                                for _ in range(abs(diff)):
+                                    self.soloist.ctl([cmd])
                                     time.sleep(0.12)
+                                if diff == 0 and not self.playback.is_playing:
+                                    self.soloist.ctl(["play"])
+                            else:
+                                self.soloist.ctl(["play", pl_uri])
+                                if idx > 0:
+                                    time.sleep(1.4)
+                                    for _ in range(idx):
+                                        self.soloist.ctl(["next"])
+                                        time.sleep(0.12)
+                            time.sleep(0.25)
+                        finally:
+                            if saved_vol > 0:
+                                self.soloist.ctl(["volume", str(saved_vol)])
+                            self._suppress_ui_updates = False
 
                     threading.Thread(target=play_pinned_at_index, daemon=True).start()
                     return
@@ -1434,21 +1445,22 @@ class LightSpotifyApp(Gtk.Window):
                 GLib.idle_add(self._show_soloist_error, err)
                 break
 
-            now_res = self.soloist.fetch_now()
-            if now_res.is_ok():
-                pb: PlaybackState = now_res.value  # type: ignore[union-attr]
-                target = should_loop_seek(pb, self.loop)
-                if target is not None and (time.monotonic() - self._last_loop_seek_ts) > 0.6:
-                    self._last_loop_seek_ts = time.monotonic()
-                    self.soloist.ctl(["seek", str(target)])
-                GLib.idle_add(self._apply_playback_ui, pb)
-            elif "not logged in" in str(getattr(now_res, "error", "")).lower():
-                GLib.idle_add(self._show_unpaired_hint)
+            if not self._suppress_ui_updates:
+                now_res = self.soloist.fetch_now()
+                if now_res.is_ok():
+                    pb: PlaybackState = now_res.value  # type: ignore[union-attr]
+                    target = should_loop_seek(pb, self.loop)
+                    if target is not None and (time.monotonic() - self._last_loop_seek_ts) > 0.6:
+                        self._last_loop_seek_ts = time.monotonic()
+                        self.soloist.ctl(["seek", str(target)])
+                    GLib.idle_add(self._apply_playback_ui, pb)
+                elif "not logged in" in str(getattr(now_res, "error", "")).lower():
+                    GLib.idle_add(self._show_unpaired_hint)
 
-            if tick % 4 == 0:
-                q_res = self.soloist.fetch_queue(10)
-                if q_res.is_ok():
-                    GLib.idle_add(self._apply_queue_ui, q_res.value)  # type: ignore[arg-type]
+                if tick % 4 == 0:
+                    q_res = self.soloist.fetch_queue(10)
+                    if q_res.is_ok():
+                        GLib.idle_add(self._apply_queue_ui, q_res.value)  # type: ignore[arg-type]
 
             tick += 1
             time.sleep(0.35 if self.loop.enabled else 0.9)
