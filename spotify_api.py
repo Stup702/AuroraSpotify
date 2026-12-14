@@ -291,6 +291,24 @@ class SpotifyWebClient:
             res = self._request_json("POST", f"/playlists/{pid}/tracks", {"uris": [track_uri]})
         return Ok(None) if res.is_ok() else res  # type: ignore[return-value]
 
+    def play_context(
+        self,
+        context_uri: str = "",
+        offset_uri: str = "",
+        uris: list[str] | None = None,
+    ) -> Result[None]:
+        body: dict[str, Any] = {}
+        if context_uri:
+            body["context_uri"] = context_uri
+            if offset_uri:
+                body["offset"] = {"uri": offset_uri}
+        elif uris:
+            body["uris"] = uris
+        else:
+            return Err("No context_uri or uris provided")
+        res = self._request_json("PUT", "/me/player/play", body)
+        return Ok(None) if res.is_ok() else res  # type: ignore[return-value]
+
     def get_library_playlists(self) -> Result[tuple[Playlist, ...]]:
         playlists: list[Playlist] = [
             Playlist(

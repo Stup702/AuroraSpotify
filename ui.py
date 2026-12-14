@@ -6,6 +6,7 @@ import datetime
 import json
 import math
 import os
+import random
 import threading
 import time
 import webbrowser
@@ -434,6 +435,7 @@ class LightSpotifyApp(Gtk.Window):
         self._checked_liked_uri = ""
         self._suppress_ui_updates = False
         self._active_menu: Gtk.Menu | None = None
+        self._col_render_limit = 200
 
         self._last_loop_seek_ts = 0.0
         self._ignore_seek = False
@@ -1318,6 +1320,7 @@ class LightSpotifyApp(Gtk.Window):
         self._render_library()
 
     def _open_collection(self, pl: Playlist) -> None:
+        self._col_render_limit = 200
         self.current_collection = pl
         self.col_hero.set_text(pl.name)
         self.col_sub.set_text(f"{pl.kind.title()} • {pl.owner}")
@@ -1377,12 +1380,14 @@ class LightSpotifyApp(Gtk.Window):
                             GLib.idle_add(self._on_collection_tracks_for, pl, merged)
                             return
                     all_liked.extend(page_tracks)
-                    GLib.idle_add(self._on_collection_tracks_for, pl, tuple(all_liked))
+                    if not next_url or len(all_liked) % 250 == 0 or len(all_liked) <= 50:
+                        GLib.idle_add(self._on_collection_tracks_for, pl, tuple(all_liked))
                     if not next_url:
                         break
                 if all_liked:
                     final = tuple(all_liked)
                     save_liked_cache(final, total or len(final))
+                    GLib.idle_add(self._on_collection_tracks_for, pl, final)
                 return
             elif pl.kind == "album":
                 res = self.web.get_album_tracks(pl.uri)
@@ -1405,11 +1410,26 @@ class LightSpotifyApp(Gtk.Window):
         for ch in self.col_track_list.get_children():
             self.col_track_list.remove(ch)
         q = self.col_filter_entry.get_text().strip().lower()
-        for idx, t in enumerate(self.current_collection_tracks, 1):
-            if q and q not in t.name.lower() and q not in t.artists.lower():
-                continue
+        matches = [
+            (idx, t)
+            for idx, t in enumerate(self.current_collection_tracks, 1)
+            if not q or q in t.name.lower() or q in t.artists.lower()
+        ]
+        for idx, t in matches[: self._col_render_limit]:
             self.col_track_list.add(self._make_track_row(idx, t))
+        if len(matches) > self._col_render_limit:
+            more_row = Gtk.ListBoxRow()
+            more_btn = Gtk.Button(
+                label=f"Show 200 more ({len(matches) - self._col_render_limit} remaining)"
+            )
+            more_btn.connect("clicked", self._on_show_more_tracks)
+            more_row.add(more_btn)
+            self.col_track_list.add(more_row)
         self.col_track_list.show_all()
+
+    def _on_show_more_tracks(self, *_) -> None:
+        self._col_render_limit += 200
+        self._render_collection_tracks()
 
     def _make_track_row(self, idx: int, t: Track) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
@@ -1551,6 +1571,37 @@ class LightSpotifyApp(Gtk.Window):
                     threading.Thread(target=play_pinned_at_index, daemon=True).start()
                     return
         if t.uri:
+            if (
+                box is self.col_track_list
+                and self.current_collection
+                and self.web.is_authenticated()
+            ):
+                col = self.current_collection
+                tracks_snapshot = self.current_collection_tracks
+
+                def play_with_context() -> None:
+                    self.soloist.ctl(["activate"])
+                    if col.kind in ("playlist", "album") and col.uri:
+                        res = self.web.play_context(context_uri=col.uri, offset_uri=t.uri)
+                    elif col.kind == "liked":
+                        if self.playback.shuffle:
+                            pool = [ct.uri for ct in tracks_snapshot if ct.uri and ct.uri != t.uri]
+                            random.shuffle(pool)
+                            uris = [t.uri, *pool[:79]]
+                        else:
+                            try:
+                                idx = tracks_snapshot.index(t)
+                            except ValueError:
+                                idx = 0
+                            uris = [ct.uri for ct in tracks_snapshot[idx : idx + 80] if ct.uri]
+                        res = self.web.play_context(uris=uris)
+                    else:
+                        res = self.web.play_context(uris=[t.uri])
+                    if not res.is_ok():
+                        self.soloist.ctl(["play", t.uri])
+
+                threading.Thread(target=play_with_context, daemon=True).start()
+                return
             self._ctl_async(["play", t.uri])
             return
         if t.name and self.web.is_authenticated():
