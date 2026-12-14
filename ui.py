@@ -402,7 +402,10 @@ class LightSpotifyApp(Gtk.Window):
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         root.pack_start(top, False, False, 0)
 
-        home_btn = Gtk.Button(label="🏠 Home")
+        home_btn = Gtk.Button()
+        home_btn.set_image(Gtk.Image.new_from_icon_name("go-home-symbolic", Gtk.IconSize.BUTTON))
+        home_btn.set_label(" Home")
+        home_btn.set_always_show_image(True)
         home_btn.connect("clicked", lambda *_: self._show_home())
         top.pack_start(home_btn, False, False, 0)
 
@@ -411,7 +414,10 @@ class LightSpotifyApp(Gtk.Window):
         self.search_entry.connect("activate", self._on_search)
         top.pack_start(self.search_entry, True, True, 0)
 
-        setup_btn = Gtk.Button(label="⚙ Setup / Login")
+        setup_btn = Gtk.Button()
+        setup_btn.set_image(Gtk.Image.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.BUTTON))
+        setup_btn.set_label(" Setup")
+        setup_btn.set_always_show_image(True)
         setup_btn.connect("clicked", lambda *_: self._open_setup_dialog(initial=False))
         top.pack_end(setup_btn, False, False, 0)
 
@@ -492,12 +498,14 @@ class LightSpotifyApp(Gtk.Window):
 
         self.now_title = Gtk.Label(label=f"Ready ({DEVICE_NAME})")
         self.now_title.set_xalign(0)
+        self.now_title.set_max_width_chars(24)
         self.now_title.set_ellipsize(Pango.EllipsizeMode.END)
         self.now_title.modify_font(Pango.FontDescription("Sans Bold 13"))
         right.pack_start(self.now_title, False, False, 0)
 
         self.now_artist = Gtk.Label(label="Connect via Spotify or select a track")
         self.now_artist.set_xalign(0)
+        self.now_artist.set_max_width_chars(28)
         self.now_artist.set_ellipsize(Pango.EllipsizeMode.END)
         self.now_artist.get_style_context().add_class("subtext")
         right.pack_start(self.now_artist, False, False, 0)
@@ -533,7 +541,7 @@ class LightSpotifyApp(Gtk.Window):
         bar.get_style_context().add_class("player-bar")
         root.pack_start(bar, False, False, 0)
 
-        # Left mini info
+        # Left mini info (fixed width so long track names never shift center controls)
         mini_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         mini_box.set_size_request(240, -1)
         bar.pack_start(mini_box, False, False, 0)
@@ -541,13 +549,18 @@ class LightSpotifyApp(Gtk.Window):
         self.mini_art.set_size_request(44, 44)
         mini_box.pack_start(self.mini_art, False, False, 0)
         mini_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        mini_box.pack_start(mini_txt, True, True, 0)
+        mini_txt.set_size_request(185, -1)
+        mini_box.pack_start(mini_txt, False, False, 0)
         self.mini_title = Gtk.Label(label="Not playing")
         self.mini_title.set_xalign(0)
+        self.mini_title.set_width_chars(22)
+        self.mini_title.set_max_width_chars(22)
         self.mini_title.set_ellipsize(Pango.EllipsizeMode.END)
         mini_txt.pack_start(self.mini_title, False, False, 0)
         self.mini_artist = Gtk.Label(label="")
         self.mini_artist.set_xalign(0)
+        self.mini_artist.set_width_chars(22)
+        self.mini_artist.set_max_width_chars(22)
         self.mini_artist.set_ellipsize(Pango.EllipsizeMode.END)
         self.mini_artist.get_style_context().add_class("subtext")
         mini_txt.pack_start(self.mini_artist, False, False, 0)
@@ -560,25 +573,49 @@ class LightSpotifyApp(Gtk.Window):
         btns.set_halign(Gtk.Align.CENTER)
         center_ctl.pack_start(btns, False, False, 0)
 
-        self.shuf_btn = Gtk.Button(label="⇄ Off")
+        self.shuf_btn = Gtk.Button()
+        self.shuf_btn.set_size_request(36, 32)
+        self.shuf_btn.set_image(
+            Gtk.Image.new_from_icon_name("media-playlist-shuffle-symbolic", Gtk.IconSize.BUTTON)
+        )
         self.shuf_btn.set_tooltip_text("Shuffle: Off")
         self.shuf_btn.connect("clicked", self._on_toggle_shuffle)
         btns.pack_start(self.shuf_btn, False, False, 0)
 
-        prev_btn = Gtk.Button(label="⏮")
+        prev_btn = Gtk.Button()
+        prev_btn.set_size_request(36, 32)
+        prev_btn.set_image(
+            Gtk.Image.new_from_icon_name("media-skip-backward-symbolic", Gtk.IconSize.BUTTON)
+        )
         prev_btn.connect("clicked", lambda *_: self._ctl_async(["prev"]))
         btns.pack_start(prev_btn, False, False, 0)
 
-        self.play_btn = Gtk.Button(label="▶")
+        self.play_btn = Gtk.Button()
+        self.play_btn.set_size_request(40, 34)
+        self.play_icon = Gtk.Image.new_from_icon_name(
+            "media-playback-start-symbolic", Gtk.IconSize.BUTTON
+        )
+        self.play_btn.set_image(self.play_icon)
         self.play_btn.get_style_context().add_class("accent-btn")
         self.play_btn.connect("clicked", self._on_play_pause)
         btns.pack_start(self.play_btn, False, False, 0)
 
-        next_btn = Gtk.Button(label="⏭")
+        next_btn = Gtk.Button()
+        next_btn.set_size_request(36, 32)
+        next_btn.set_image(
+            Gtk.Image.new_from_icon_name("media-skip-forward-symbolic", Gtk.IconSize.BUTTON)
+        )
         next_btn.connect("clicked", lambda *_: self._ctl_async(["next"]))
         btns.pack_start(next_btn, False, False, 0)
 
-        self.rep_btn = Gtk.Button(label="↻ Off")
+        self.rep_btn = Gtk.Button()
+        self.rep_btn.set_size_request(54, 32)
+        self.rep_icon = Gtk.Image.new_from_icon_name(
+            "media-playlist-repeat-symbolic", Gtk.IconSize.BUTTON
+        )
+        self.rep_btn.set_image(self.rep_icon)
+        self.rep_btn.set_label(" Off")
+        self.rep_btn.set_always_show_image(True)
         self.rep_btn.set_tooltip_text("Repeat: Off (click for Playlist)")
         self.rep_btn.connect("clicked", self._on_cycle_repeat)
         btns.pack_start(self.rep_btn, False, False, 0)
@@ -623,10 +660,15 @@ class LightSpotifyApp(Gtk.Window):
         right_ctl.pack_start(btn_clr, False, False, 0)
 
         self.loop_lbl = Gtk.Label(label="")
+        self.loop_lbl.set_size_request(74, -1)
         self.loop_lbl.get_style_context().add_class("subtext")
         right_ctl.pack_start(self.loop_lbl, False, False, 0)
 
-        act_btn = Gtk.Button(label="🔊")
+        act_btn = Gtk.Button()
+        act_btn.set_size_request(34, 32)
+        act_btn.set_image(
+            Gtk.Image.new_from_icon_name("audio-speakers-symbolic", Gtk.IconSize.BUTTON)
+        )
         act_btn.set_tooltip_text("Activate this PC as Spotify Connect speaker")
         act_btn.connect("clicked", lambda *_: self._ctl_async(["activate"]))
         right_ctl.pack_start(act_btn, False, False, 0)
@@ -1425,16 +1467,17 @@ class LightSpotifyApp(Gtk.Window):
 
     def _apply_playback_ui(self, pb: PlaybackState) -> bool:
         self.playback = pb
-        self.play_btn.set_label("⏸" if pb.is_playing else "▶")
+        self.play_icon.set_from_icon_name(
+            "media-playback-pause-symbolic" if pb.is_playing else "media-playback-start-symbolic",
+            Gtk.IconSize.BUTTON,
+        )
 
         shuf_ctx = self.shuf_btn.get_style_context()
         if pb.shuffle:
             shuf_ctx.add_class("pill-active")
-            self.shuf_btn.set_label("⇄ On")
             self.shuf_btn.set_tooltip_text("Shuffle: On (click to turn off)")
         else:
             shuf_ctx.remove_class("pill-active")
-            self.shuf_btn.set_label("⇄ Off")
             self.shuf_btn.set_tooltip_text("Shuffle: Off (click to turn on)")
 
         rep_ctx = self.rep_btn.get_style_context()
@@ -1442,14 +1485,23 @@ class LightSpotifyApp(Gtk.Window):
         rep_ctx.remove_class("loop-active")
         if pb.repeat == "track":
             rep_ctx.add_class("loop-active")
-            self.rep_btn.set_label("↻ 1")
+            self.rep_icon.set_from_icon_name(
+                "media-playlist-repeat-song-symbolic", Gtk.IconSize.BUTTON
+            )
+            self.rep_btn.set_label(" 1")
             self.rep_btn.set_tooltip_text("Repeat: This Song (click for Off)")
         elif pb.repeat == "context":
             rep_ctx.add_class("pill-active")
-            self.rep_btn.set_label("↻ All")
+            self.rep_icon.set_from_icon_name(
+                "media-playlist-repeat-symbolic", Gtk.IconSize.BUTTON
+            )
+            self.rep_btn.set_label(" All")
             self.rep_btn.set_tooltip_text("Repeat: Playlist (click for This Song)")
         else:
-            self.rep_btn.set_label("↻ Off")
+            self.rep_icon.set_from_icon_name(
+                "media-playlist-repeat-symbolic", Gtk.IconSize.BUTTON
+            )
+            self.rep_btn.set_label(" Off")
             self.rep_btn.set_tooltip_text("Repeat: Off (click for Playlist)")
         if pb.track:
             self.now_title.set_text(pb.track.name)
