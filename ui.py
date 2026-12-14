@@ -310,6 +310,10 @@ def build_css(t: Theme) -> str:
         color: {t.subtext};
         font-size: 11px;
     }}
+    .playing-title {{
+        color: {t.button};
+        font-weight: bold;
+    }}
     .section-title {{
         color: {t.text};
         font-weight: bold;
@@ -446,6 +450,8 @@ class LightSpotifyApp(Gtk.Window):
         self._pos_ts_ms = 0
         self._pos_speed = 0.0
         self._last_queue_track_uri = ""
+        self._last_playing_ctx = ("", "")
+        self._local_liked_playing = False
 
         self._last_loop_seek_ts = 0.0
         self._ignore_seek = False
@@ -1051,12 +1057,34 @@ class LightSpotifyApp(Gtk.Window):
             lbl = Gtk.Label(label=pl.name)
             lbl.set_xalign(0)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            is_active_pl = (
+                bool(self.playback.context_uri and pl.uri == self.playback.context_uri)
+                or (
+                    pl.kind == "liked"
+                    and (
+                        self.playback.context_name.lower() == "liked songs"
+                        or (self._local_liked_playing and not self.playback.context_uri)
+                    )
+                )
+            )
+            if is_active_pl:
+                lbl.get_style_context().add_class("playing-title")
             vbox.pack_start(lbl, False, False, 0)
             sub = Gtk.Label(label=f"{pl.kind.title()} • {pl.owner}")
             sub.set_xalign(0)
             sub.set_ellipsize(Pango.EllipsizeMode.END)
             sub.get_style_context().add_class("subtext")
             vbox.pack_start(sub, False, False, 0)
+
+            if is_active_pl:
+                spk = Gtk.Image.new_from_icon_name(
+                    "audio-volume-high-symbolic"
+                    if self.playback.is_playing
+                    else "media-playback-pause-symbolic",
+                    Gtk.IconSize.MENU,
+                )
+                spk.get_style_context().add_class("playing-title")
+                hbox.pack_end(spk, False, False, 0)
 
             self.lib_list.add(row)
         self.lib_list.show_all()
@@ -1624,8 +1652,10 @@ class LightSpotifyApp(Gtk.Window):
                 def play_with_context() -> None:
                     self.soloist.ctl(["activate"])
                     if col.kind in ("playlist", "album") and col.uri:
+                        self._local_liked_playing = False
                         res = self.web.play_context(context_uri=col.uri, offset_uri=t.uri)
                     elif col.kind == "liked":
+                        self._local_liked_playing = True
                         if self.playback.shuffle:
                             pool = [ct.uri for ct in tracks_snapshot if ct.uri and ct.uri != t.uri]
                             random.shuffle(pool)
@@ -1983,6 +2013,13 @@ class LightSpotifyApp(Gtk.Window):
         self._ignore_vol = True
         self.vol_scale.set_value(pb.volume)
         self._ignore_vol = False
+
+        if pb.context_uri:
+            self._local_liked_playing = False
+        ctx_key = (pb.context_uri, pb.context_name, pb.is_playing, self._local_liked_playing)
+        if ctx_key != self._last_playing_ctx:
+            self._last_playing_ctx = ctx_key
+            self._render_library()
         return False
 
     def _refresh_queue_once(self) -> None:

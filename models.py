@@ -89,6 +89,8 @@ class PlaybackState:
     shuffle: bool = False
     repeat: str = "off"
     connected: bool = False
+    context_uri: str = ""
+    context_name: str = ""
 
 
 @dataclass(frozen=True)

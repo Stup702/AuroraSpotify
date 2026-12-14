@@ -200,6 +200,12 @@ def decode_now_json(raw_json: str) -> Result[PlaybackState]:
     shuffle = bool(opts.get("shuffle") or data.get("shuffle") or data.get("shuffle_state"))
     repeat = str(opts.get("repeat") or data.get("repeat") or data.get("repeat_state") or "off")
 
+    ctx = data.get("context") if isinstance(data.get("context"), dict) else {}
+    ctx_uri = str(ctx.get("uri") or "").strip()
+    ctx_name = str(
+        ((ctx.get("decorations") or {}).get("identity") or {}).get("name") or ""
+    ).strip()
+
     return Ok(
         PlaybackState(
             is_playing=is_playing,
@@ -209,6 +215,8 @@ def decode_now_json(raw_json: str) -> Result[PlaybackState]:
             shuffle=shuffle,
             repeat=repeat,
             connected=True,
+            context_uri=ctx_uri,
+            context_name=ctx_name,
         )
     )
 

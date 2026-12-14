@@ -59,6 +59,7 @@ class TestModels(unittest.TestCase):
         payload = (
             '{"status":"playing","volume":71,"options":{"shuffle":true,"repeat":"context"},'
             '"position":{"position_ms":65863},'
+            '"context":{"uri":"spotify:playlist:abc","decorations":{"identity":{"name":"Adore"}}},'
             '"item":{"uri":"spotify:track:123","decorations":{"identity":{"name":"Test Song"},'
             '"visual_identity":{"cover":[{"url":"https://img/large","size":"large"}]},'
             '"parent":{"entity":{"decorations":{"identity":{"name":"Test Album"}}}},'
@@ -73,6 +74,8 @@ class TestModels(unittest.TestCase):
         self.assertEqual(pb.volume, 71)
         self.assertTrue(pb.shuffle)
         self.assertEqual(pb.repeat, "context")
+        self.assertEqual(pb.context_uri, "spotify:playlist:abc")
+        self.assertEqual(pb.context_name, "Adore")
         self.assertEqual(pb.track.name, "Test Song")  # type: ignore[union-attr]
         self.assertEqual(pb.track.artists, "Lorde")  # type: ignore[union-attr]
         self.assertEqual(pb.track.image_url, "https://img/large")  # type: ignore[union-attr]
