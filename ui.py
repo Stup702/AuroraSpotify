@@ -437,6 +437,7 @@ class LightSpotifyApp(Gtk.Window):
         self._suppress_ui_updates = False
         self._active_menu: Gtk.Menu | None = None
         self._col_render_limit = 200
+        self._last_recent_refresh = 0.0
 
         self._last_loop_seek_ts = 0.0
         self._ignore_seek = False
@@ -937,6 +938,26 @@ class LightSpotifyApp(Gtk.Window):
 
     def _show_home(self) -> None:
         self.center_stack.set_visible_child_name("home")
+        if self.web.is_authenticated():
+            self._refresh_recent_async()
+
+    def _refresh_recent_async(self) -> None:
+        now = time.monotonic()
+        if now - self._last_recent_refresh < 5.0:
+            return
+        self._last_recent_refresh = now
+
+        def worker() -> None:
+            res = self.web.get_recently_played()
+            if res.is_ok():
+                GLib.idle_add(self._on_recent_loaded, res.value)  # type: ignore[arg-type]
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_recent_loaded(self, recent: tuple[Track, ...]) -> bool:
+        self.recently_played = recent
+        self._render_home()
+        return False
 
     # --- Async Data & Actions ---
     def _ctl_async(self, args: list[str]) -> None:
@@ -1915,6 +1936,8 @@ class LightSpotifyApp(Gtk.Window):
                 self._ignore_seek = False
             if pb.track.uri and pb.track.uri != self._checked_liked_uri:
                 self._refresh_liked_status(pb.track.uri)
+                if self.web.is_authenticated():
+                    self._refresh_recent_async()
             if pb.track.image_url and pb.track.image_url != self._current_art_url:
                 self._current_art_url = pb.track.image_url
                 self._load_image_into(pb.track.image_url, self.now_art, 240)
