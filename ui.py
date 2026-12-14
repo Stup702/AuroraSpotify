@@ -421,9 +421,37 @@ class LightSpotifyApp(Gtk.Window):
         top.pack_start(home_btn, False, False, 0)
 
         self.search_entry = Gtk.Entry()
-        self.search_entry.set_placeholder_text("What do you want to play? (or paste Spotify link/URI)")
+        self.search_entry.set_placeholder_text("What do you want to play? (search or paste Spotify link/URI)")
         self.search_entry.connect("activate", self._on_search)
         top.pack_start(self.search_entry, True, True, 0)
+
+        search_btn = Gtk.Button()
+        search_btn.set_image(
+            Gtk.Image.new_from_icon_name("system-search-symbolic", Gtk.IconSize.BUTTON)
+        )
+        search_btn.set_tooltip_text("Search")
+        search_btn.connect("clicked", self._on_search)
+        top.pack_start(search_btn, False, False, 0)
+
+        search_play_btn = Gtk.Button()
+        search_play_btn.set_image(
+            Gtk.Image.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON)
+        )
+        search_play_btn.set_label(" Play")
+        search_play_btn.set_always_show_image(True)
+        search_play_btn.set_tooltip_text("Play pasted link/URI or top search result")
+        search_play_btn.connect("clicked", self._on_search_and_play)
+        top.pack_start(search_play_btn, False, False, 0)
+
+        web_btn = Gtk.Button()
+        web_btn.set_image(
+            Gtk.Image.new_from_icon_name("web-browser-symbolic", Gtk.IconSize.BUTTON)
+        )
+        web_btn.set_label(" Web")
+        web_btn.set_always_show_image(True)
+        web_btn.set_tooltip_text("Open current track (or open.spotify.com) in browser")
+        web_btn.connect("clicked", self._on_open_web)
+        top.pack_start(web_btn, False, False, 0)
 
         setup_btn = Gtk.Button()
         setup_btn.set_image(Gtk.Image.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.BUTTON))
@@ -1409,6 +1437,41 @@ class LightSpotifyApp(Gtk.Window):
             GLib.idle_add(self._on_search_results, tracks, cols)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_search_and_play(self, *_) -> None:
+        raw = self.search_entry.get_text().strip()
+        if not raw:
+            return
+        uri = normalize_spotify_uri(raw)
+        if uri.startswith("spotify:"):
+            self._ctl_async(["play", uri])
+            return
+        if not self.web.is_authenticated():
+            self._open_setup_dialog(initial=False)
+            return
+
+        def worker() -> None:
+            res = self.web.search(raw)
+            tracks, cols = res.unwrap_or(((), ()))
+            if tracks and tracks[0].uri:
+                self.soloist.ctl(["play", tracks[0].uri])
+            GLib.idle_add(self._on_search_results, tracks, cols)
+
+        self.search_hero.set_text(f"Search: {raw}")
+        self.center_stack.set_visible_child_name("search")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_open_web(self, *_) -> None:
+        raw = self.search_entry.get_text().strip()
+        if raw.startswith("https://open.spotify.com/"):
+            webbrowser.open(raw)
+            return
+        t = self.playback.track
+        if t and t.uri.startswith("spotify:track:"):
+            tid = t.uri.split(":")[-1]
+            webbrowser.open(f"https://open.spotify.com/track/{tid}")
+            return
+        webbrowser.open("https://open.spotify.com")
 
     def _on_search_results(
         self, tracks: tuple[Track, ...], cols: tuple[Playlist, ...]

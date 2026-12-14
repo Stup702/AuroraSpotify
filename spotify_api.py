@@ -387,7 +387,7 @@ class SpotifyWebClient:
         return Ok(tuple(unique))
 
     def search(self, query: str) -> Result[tuple[tuple[Track, ...], tuple[Playlist, ...]]]:
-        q = urlencode({"q": query, "type": "track,playlist,album", "limit": 15})
+        q = urlencode({"q": query, "type": "track,playlist,album", "limit": 10})
         res = self._get_json(f"/search?{q}")
         if not res.is_ok():
             return res  # type: ignore[return-value]
