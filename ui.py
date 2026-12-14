@@ -146,6 +146,7 @@ def load_pinned() -> tuple[Playlist, ...]:
                 name=str(item.get("name") or "Pinned"),
                 owner="Pinned",
                 kind="pinned",
+                image_url=str(item.get("image_url") or ""),
             )
             for item in raw
             if isinstance(item, dict) and item.get("uri")
@@ -158,7 +159,11 @@ def save_pinned(items: tuple[Playlist, ...]) -> None:
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
         with open(PINNED_FILE, "w", encoding="utf-8") as f:
-            json.dump([{"name": p.name, "uri": p.uri} for p in items], f, indent=2)
+            json.dump(
+                [{"name": p.name, "uri": p.uri, "image_url": p.image_url} for p in items],
+                f,
+                indent=2,
+            )
     except OSError:
         pass
 
@@ -1058,6 +1063,13 @@ class LightSpotifyApp(Gtk.Window):
             return False
         listbox.select_row(row)
         menu = Gtk.Menu()
+        img_item = Gtk.MenuItem(label="Set Cover Image...")
+        img_item.connect("activate", lambda *_: self._set_pinned_image(pl.uri))
+        menu.append(img_item)
+        if pl.image_url:
+            clr_item = Gtk.MenuItem(label="Clear Cover Image")
+            clr_item.connect("activate", lambda *_: self._clear_pinned_image(pl.uri))
+            menu.append(clr_item)
         item = Gtk.MenuItem(label=f'Unpin "{pl.name}"')
         item.connect("activate", lambda *_: self._unpin(pl.uri))
         menu.append(item)
@@ -1065,6 +1077,57 @@ class LightSpotifyApp(Gtk.Window):
         self._active_menu = menu
         menu.popup_at_pointer(event)
         return True
+
+    def _set_pinned_image(self, uri: str) -> None:
+        dlg = Gtk.FileChooserDialog(
+            title="Choose Cover Image",
+            transient_for=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OPEN, Gtk.ResponseType.OK,
+        )
+        flt = Gtk.FileFilter()
+        flt.set_name("Images (PNG, JPG, WebP, SVG)")
+        for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.svg"):
+            flt.add_pattern(pat)
+        dlg.add_filter(flt)
+        resp = dlg.run()
+        path = dlg.get_filename() or ""
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK or not path:
+            return
+        self.pinned = tuple(
+            Playlist(
+                uri=p.uri,
+                name=p.name,
+                owner=p.owner,
+                kind=p.kind,
+                image_url=path if p.uri == uri else p.image_url,
+                total_tracks=p.total_tracks,
+            )
+            for p in self.pinned
+        )
+        save_pinned(self.pinned)
+        self._render_library()
+        if self.current_collection and self.current_collection.uri == uri:
+            self._load_image_into(path, self.col_art, 110)
+
+    def _clear_pinned_image(self, uri: str) -> None:
+        self.pinned = tuple(
+            Playlist(
+                uri=p.uri,
+                name=p.name,
+                owner=p.owner,
+                kind=p.kind,
+                image_url="" if p.uri == uri else p.image_url,
+                total_tracks=p.total_tracks,
+            )
+            for p in self.pinned
+        )
+        save_pinned(self.pinned)
+        self._render_library()
 
     def _unpin(self, uri: str) -> None:
         self.pinned = tuple(p for p in self.pinned if p.uri != uri)
