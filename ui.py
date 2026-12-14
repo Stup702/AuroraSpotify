@@ -235,12 +235,13 @@ def build_css(t: Theme) -> str:
     window, .root-bg {{
         background-color: {t.main};
         color: {t.text};
+        font-size: 13px;
     }}
     .panel {{
         background-color: {t.sidebar};
         border: 1px solid {t.misc};
-        border-radius: 10px;
-        padding: 10px;
+        border-radius: 12px;
+        padding: 14px;
     }}
     .player-bar {{
         background-color: {t.player};
@@ -326,7 +327,7 @@ def build_css(t: Theme) -> str:
     }}
     .subtext {{
         color: {t.subtext};
-        font-size: 11px;
+        font-size: 12px;
     }}
     .playing-title {{
         color: {t.button};
@@ -335,7 +336,7 @@ def build_css(t: Theme) -> str:
     .section-title {{
         color: {t.text};
         font-weight: bold;
-        font-size: 15px;
+        font-size: 16px;
     }}
     list, row {{
         background-color: transparent;
@@ -580,8 +581,8 @@ class LightSpotifyApp(Gtk.Window):
         root.pack_start(body, True, True, 0)
 
         # Left Sidebar: Your Library
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        left.set_size_request(270, -1)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        left.set_size_request(295, -1)
         left.get_style_context().add_class("panel")
         body.pack_start(left, False, False, 0)
 
@@ -630,8 +631,8 @@ class LightSpotifyApp(Gtk.Window):
         self._build_search_view()
 
         # Right Sidebar: Now Playing + Queue
-        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        right.set_size_request(280, -1)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        right.set_size_request(310, -1)
         right.get_style_context().add_class("panel")
         body.pack_start(right, False, False, 0)
 
@@ -641,7 +642,7 @@ class LightSpotifyApp(Gtk.Window):
         right.pack_start(np_hdr, False, False, 0)
 
         self.now_art = Gtk.Image()
-        self.now_art.set_size_request(240, 240)
+        self.now_art.set_size_request(272, 272)
         right.pack_start(self.now_art, False, False, 0)
 
         self.now_title = Gtk.Label(label=f"Ready ({DEVICE_NAME})")
@@ -875,10 +876,10 @@ class LightSpotifyApp(Gtk.Window):
         self.home_grid.set_column_spacing(8)
         box.pack_start(self.home_grid, False, False, 0)
 
-        mfy_hdr = Gtk.Label(label="Made For You (from your Library)")
-        mfy_hdr.set_xalign(0)
-        mfy_hdr.get_style_context().add_class("section-title")
-        box.pack_start(mfy_hdr, False, False, 4)
+        self.mfy_hdr = Gtk.Label(label="Made For You (from your Library)")
+        self.mfy_hdr.set_xalign(0)
+        self.mfy_hdr.get_style_context().add_class("section-title")
+        box.pack_start(self.mfy_hdr, False, False, 4)
 
         self.made_for_you_box = Gtk.FlowBox()
         self.made_for_you_box.set_max_children_per_line(4)
@@ -1064,11 +1065,11 @@ class LightSpotifyApp(Gtk.Window):
             row.add(hbox)
 
             img = Gtk.Image()
-            img.set_size_request(36, 36)
+            img.set_size_request(42, 42)
             hbox.pack_start(img, False, False, 0)
             art_src = _collection_art(pl)
             if art_src:
-                self._load_image_into(art_src, img, 36)
+                self._load_image_into(art_src, img, 42)
 
             vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             hbox.pack_start(vbox, True, True, 0)
@@ -1120,11 +1121,11 @@ class LightSpotifyApp(Gtk.Window):
             hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             btn.add(hbox)
             img = Gtk.Image()
-            img.set_size_request(36, 36)
+            img.set_size_request(44, 44)
             hbox.pack_start(img, False, False, 0)
             art_src = _collection_art(pl)
             if art_src:
-                self._load_image_into(art_src, img, 36)
+                self._load_image_into(art_src, img, 44)
             lbl = Gtk.Label(label=pl.name)
             lbl.set_xalign(0)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
@@ -1133,6 +1134,8 @@ class LightSpotifyApp(Gtk.Window):
             self.home_grid.add(btn)
 
         made = [p for p in self.playlists if p.owner.lower() == "spotify"][:8]
+        self.mfy_hdr.set_visible(bool(made))
+        self.made_for_you_box.set_visible(bool(made))
         for pl in made:
             btn = Gtk.Button()
             btn.get_style_context().add_class("card-btn")
@@ -1522,8 +1525,8 @@ class LightSpotifyApp(Gtk.Window):
     def _make_track_row(self, idx: int, t: Track) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
         row._track = t  # type: ignore[attr-defined]
-        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        hbox.set_border_width(4)
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hbox.set_border_width(6)
         row.add(hbox)
 
         num = Gtk.Label(label=str(idx))
@@ -2026,7 +2029,7 @@ class LightSpotifyApp(Gtk.Window):
                 threading.Thread(target=self._refresh_queue_once, daemon=True).start()
             if pb.track.image_url and pb.track.image_url != self._current_art_url:
                 self._current_art_url = pb.track.image_url
-                self._load_image_into(pb.track.image_url, self.now_art, 240)
+                self._load_image_into(pb.track.image_url, self.now_art, 272)
                 self._load_image_into(pb.track.image_url, self.mini_art, 44)
         self._ignore_vol = True
         self.vol_scale.set_value(pb.volume)
